@@ -1,0 +1,206 @@
+package com.aptos.harness;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.UUID;
+import java.util.function.Supplier;
+
+/**
+ * Simulated POS terminals. Each terminal buffers events in a local queue (it may be offline for hours), enforces the
+ * per-card offline spend cap locally BEFORE queuing an offline gift-card redemption, and later flushes its queue as
+ * batches. The same terminal can therefore never approve more than the cap for one card, but several offline
+ * terminals each can: that cross-store overspend is what the ledger must absorb and flag.
+ */
+final class TerminalSimulator {
+
+    static final long OFFLINE_CAP_MINOR = 2500;
+
+    static final class Terminal {
+        final String id;
+        final String storeId;
+        final Map<String, Long> offlineSpentByCard = new HashMap<>();
+        final List<SimEvent> queue = new ArrayList<>();
+        long localDeclines;
+
+        Terminal(String id, String storeId) {
+            this.id = id;
+            this.storeId = storeId;
+        }
+
+        /** @return false if the local offline cap refused the redemption (customer is told no at the till). */
+        boolean record(SimEvent e) {
+            if (e.isOfflineRedeem()) {
+                long spent = offlineSpentByCard.getOrDefault(e.cardId, 0L);
+                if (spent + e.amount > OFFLINE_CAP_MINOR) {
+                    localDeclines++;
+                    return false;
+                }
+                offlineSpentByCard.put(e.cardId, spent + e.amount);
+            }
+            queue.add(e);
+            return true;
+        }
+    }
+
+    private final Map<String, Terminal> terminals = new LinkedHashMap<>();
+
+    Terminal addTerminal(String terminalId, String storeId) {
+        return terminals.computeIfAbsent(terminalId, id -> new Terminal(id, storeId));
+    }
+
+    boolean record(SimEvent e) {
+        return terminals.get(e.terminalId).record(e);
+    }
+
+    long localDeclines() {
+        return terminals.values().stream().mapToLong(t -> t.localDeclines).sum();
+    }
+
+    List<SimEvent> allQueued() {
+        List<SimEvent> all = new ArrayList<>();
+        terminals.values().forEach(t -> all.addAll(t.queue));
+        return all;
+    }
+
+    /** Per-terminal monotonically increasing sequence numbers in occurrence order. */
+    void finalizeSequences() {
+        for (Terminal t : terminals.values()) {
+            t.queue.sort(Comparator.comparing((SimEvent e) -> e.occurredAt).thenComparing(e -> e.eventId));
+            long seq = 1;
+            for (SimEvent e : t.queue) {
+                e.seq = seq++;
+            }
+        }
+    }
+
+    // --------------------------------------------------------------------------------- batching
+
+    /**
+     * Turns terminal queues into the arrival schedule (sorted by virtual time): ordinary flushes (large when a store
+     * outage ended), probe groups, the gift-card seed + race batches, and re-sent duplicates.
+     */
+    List<Batch> buildBatches(Random rng, List<List<SimEvent>> probeGroups, double dupRate, int dupTarget,
+                             Instant stressTime, Supplier<UUID> batchIds) {
+        List<Batch> out = new ArrayList<>();
+
+        // 1. ordinary terminal flushes
+        for (Terminal t : terminals.values()) {
+            List<SimEvent> base = t.queue.stream().filter(e -> e.stream == SimEvent.Stream.BASE)
+                    .sorted(Comparator.comparing((SimEvent e) -> e.arrival).thenComparing(e -> e.eventId)).toList();
+            List<SimEvent> group = new ArrayList<>();
+            for (SimEvent e : base) {
+                if (!group.isEmpty() && !sameFlush(group, e)) {
+                    out.add(flush(t.storeId, group, batchIds, "FLUSH"));
+                    group = new ArrayList<>();
+                }
+                group.add(e);
+            }
+            if (!group.isEmpty()) {
+                out.add(flush(t.storeId, group, batchIds, "FLUSH"));
+            }
+        }
+
+        // 2. atomic probe groups (each is exactly one batch)
+        for (List<SimEvent> g : probeGroups) {
+            out.add(flush(g.get(0).storeId, g, batchIds, "PROBE"));
+        }
+
+        // 3. gift cards: seed (loads) then race
+        List<SimEvent> loads = allQueued().stream().filter(e -> e.stream == SimEvent.Stream.SEED).toList();
+        for (int i = 0; i < loads.size(); i += 20) {
+            List<SimEvent> chunk = loads.subList(i, Math.min(loads.size(), i + 20));
+            out.add(new Batch(batchIds.get(), null, new ArrayList<>(chunk),
+                    stressTime.minusSeconds(60).plusMillis(i), false, "GC-SEED"));
+        }
+        Map<String, List<Batch>> raceByCard = new LinkedHashMap<>();
+        List<SimEvent> stress = allQueued().stream().filter(e -> e.stream == SimEvent.Stream.STRESS)
+                .sorted(Comparator.comparing((SimEvent e) -> e.cardId).thenComparing(e -> e.occurredAt)).toList();
+        Map<String, List<SimEvent>> byCardTerminal = new LinkedHashMap<>();
+        for (SimEvent e : stress) {
+            String key = e.isOfflineRedeem() ? e.cardId + "|" + e.terminalId : e.cardId + "|" + e.eventId;
+            byCardTerminal.computeIfAbsent(key, k -> new ArrayList<>()).add(e);
+        }
+        int cardIdx = -1;
+        String lastCard = null;
+        boolean first = true;
+        for (var entry : byCardTerminal.entrySet()) {
+            List<SimEvent> evs = entry.getValue();
+            String card = evs.get(0).cardId;
+            if (!card.equals(lastCard)) {
+                cardIdx++;
+                lastCard = card;
+            }
+            Batch b = new Batch(batchIds.get(), null, evs, stressTime.plusMillis(cardIdx).plusNanos(rng.nextInt(900_000)),
+                    first, "GC-RACE");
+            first = false;
+            raceByCard.computeIfAbsent(card, c -> new ArrayList<>()).add(b);
+            out.add(b);
+        }
+
+        // 4. exact duplicates: same event_id re-sent later in a different batch (lost-ack retries, replays)
+        List<SimEvent> unique = allQueued();
+        List<SimEvent> pool = new ArrayList<>(unique);
+        Collections.shuffle(pool, rng);
+        List<SimEvent> dups = pool.subList(0, Math.min(dupTarget, pool.size()));
+        Map<String, List<SimEvent>> dupByStore = new LinkedHashMap<>();
+        Map<UUID, Instant> dupArrival = new HashMap<>();
+        for (SimEvent e : dups) {
+            if (e.stream == SimEvent.Stream.SEED || e.stream == SimEvent.Stream.STRESS) {
+                out.add(new Batch(batchIds.get(), null, List.of(e),
+                        stressTime.plusMillis(20).plusNanos(rng.nextInt(900_000)), false, "GC-DUP"));
+            } else {
+                dupArrival.put(e.eventId, e.arrival.plus(Duration.ofMinutes(20 + rng.nextInt(460))));
+                dupByStore.computeIfAbsent(e.storeId, s -> new ArrayList<>()).add(e);
+            }
+        }
+        for (var entry : dupByStore.entrySet()) {
+            List<SimEvent> list = new ArrayList<>(entry.getValue());
+            list.sort(Comparator.comparing((SimEvent e) -> dupArrival.get(e.eventId)).thenComparing(e -> e.eventId));
+            List<SimEvent> group = new ArrayList<>();
+            Instant start = null;
+            for (SimEvent e : list) {
+                Instant t = dupArrival.get(e.eventId);
+                if (!group.isEmpty() && (group.size() >= 300 || Duration.between(start, t).toMinutes() > 30)) {
+                    out.add(new Batch(batchIds.get(), entry.getKey(), group, dupArrival.get(group.get(group.size() - 1).eventId),
+                            false, "DUP"));
+                    group = new ArrayList<>();
+                }
+                if (group.isEmpty()) {
+                    start = t;
+                }
+                group.add(e);
+            }
+            if (!group.isEmpty()) {
+                out.add(new Batch(batchIds.get(), entry.getKey(), group, dupArrival.get(group.get(group.size() - 1).eventId),
+                        false, "DUP"));
+            }
+        }
+
+        out.sort(Comparator.comparing(Batch::virtualTime));
+        return out;
+    }
+
+    private static boolean sameFlush(List<SimEvent> group, SimEvent next) {
+        SimEvent first = group.get(0);
+        boolean outage = first.outageDelayed;
+        if (outage != next.outageDelayed) {
+            return false;
+        }
+        int limit = outage ? 1000 : 500;
+        long windowMin = outage ? 15 : 60;
+        return group.size() < limit && Duration.between(first.arrival, next.arrival).toMinutes() <= windowMin;
+    }
+
+    private static Batch flush(String lane, List<SimEvent> events, Supplier<UUID> batchIds, String label) {
+        Instant t = events.stream().map(e -> e.arrival).max(Comparator.naturalOrder()).orElseThrow();
+        return new Batch(batchIds.get(), lane, new ArrayList<>(events), t, false, label);
+    }
+}

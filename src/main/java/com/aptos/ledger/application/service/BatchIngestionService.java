@@ -16,7 +16,7 @@ import org.springframework.stereotype.Service;
 public class BatchIngestionService {
 
     private static final Logger log = LoggerFactory.getLogger(BatchIngestionService.class);
-    private static final int MAX_ATTEMPTS = 8;
+    private static final int MAX_ATTEMPTS = 20;
     private static final Set<String> RETRYABLE_SQL_STATES = Set.of("40001", "40P01");
 
     private final BatchTransactionalProcessor processor;
@@ -60,7 +60,9 @@ public class BatchIngestionService {
 
     private static void backoff(int attempt) {
         try {
-            Thread.sleep(ThreadLocalRandom.current().nextLong(5L, 20L * attempt));
+            // exponential, fully jittered: ~20ms, 40ms, ... capped at 500ms, so contending batches spread out
+            long bound = Math.min(500L, 10L << Math.min(attempt, 6));
+            Thread.sleep(ThreadLocalRandom.current().nextLong(1L, bound + 1));
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while retrying batch", ie);

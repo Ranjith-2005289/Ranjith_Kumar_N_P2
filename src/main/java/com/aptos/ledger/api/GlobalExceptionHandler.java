@@ -1,5 +1,4 @@
 package com.aptos.ledger.api;
-
 import com.aptos.ledger.application.service.BatchIngestionService;
 import com.aptos.ledger.application.service.NotFoundException;
 import com.aptos.ledger.domain.GiftCardBlockedException;
@@ -81,3 +80,4 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
                 .body(problem(HttpStatus.INTERNAL_SERVER_ERROR, "Internal error", "Unexpected server error"));
     }
 }
+

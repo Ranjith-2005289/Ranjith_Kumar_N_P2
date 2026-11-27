@@ -1,0 +1,356 @@
+package com.aptos.harness;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import java.time.Duration;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+
+/** Queries the live REST API after ingestion and checks the five Definition-of-Done invariants plus extras. */
+final class InvariantChecker {
+
+    record Check(String id, String name, boolean pass, String evidence) {}
+
+    private final HttpApi api;
+    private final HarnessConfig cfg;
+    private final Workload workload;
+    private final ChaosLoadRunner.RunResult run;
+    private final Oracle oracle;
+    private final List<Check> checks = new ArrayList<>();
+    private final Duration t = Duration.ofSeconds(60);
+
+    InvariantChecker(HttpApi api, HarnessConfig cfg, Workload workload, ChaosLoadRunner.RunResult run) {
+        this.api = api;
+        this.cfg = cfg;
+        this.workload = workload;
+        this.run = run;
+        this.oracle = Oracle.compute(workload.uniqueEvents());
+    }
+
+    List<Check> runAll() {
+        checkStoreDays();                 // invariant 1 (+ day-close inputs for 3)
+        checkReadIsolation();             // invariant 2
+        checkGiftCards();                 // invariant 4
+        checkLoyalty();                   // extra: PN-counter convergence
+        checkExceptions();                // extra: parked returns all resolved
+        checkRebuild();                   // invariant 5
+        return checks;
+    }
+
+    private void add(String id, String name, boolean pass, String evidence) {
+        checks.add(new Check(id, name, pass, evidence));
+    }
+
+    // ------------------------------------------------------------------ 1 + 3: store days, adjustments, closes
+
+    private void checkStoreDays() {
+        List<String> allStores = new ArrayList<>(workload.stores());
+        allStores.add(workload.probeStore());
+
+        long compared = 0, mismatches = 0, adjustmentCount = 0, adjustmentSum = 0, storeMismatch = 0;
+        List<String> samples = new ArrayList<>();
+        Map<String, JsonNode> dayViews = new HashMap<>();
+        long apiErrors = 0;
+
+        for (String store : allStores) {
+            HttpApi.Resp totals = api.get("/api/v1/stores/" + store + "/totals", t);
+            if (!totals.ok()) {
+                apiErrors++;
+                samples.add("GET totals " + store + " -> " + totals.status());
+                continue;
+            }
+            Map<LocalDate, Long> rowTotal = new TreeMap<>();
+            Map<LocalDate, Long> appliedSum = new HashMap<>();
+            Map<LocalDate, Long> originAdj = new HashMap<>();
+            for (JsonNode d : totals.body().path("days")) {
+                LocalDate day = LocalDate.parse(d.path("businessDay").asText());
+                rowTotal.put(day, d.path("totalMinor").asLong());
+                HttpApi.Resp dv = api.get("/api/v1/stores/" + store + "/days/" + day, t);
+                if (!dv.ok()) {
+                    apiErrors++;
+                    samples.add("GET day " + store + " " + day + " -> " + dv.status());
+                    continue;
+                }
+                dayViews.put(store + "|" + day, dv.body());
+                for (JsonNode a : dv.body().path("adjustmentsAppliedToThisDay")) {
+                    long delta = a.path("deltaMinor").asLong();
+                    appliedSum.merge(day, delta, Long::sum);
+                    originAdj.merge(LocalDate.parse(a.path("originDay").asText()), delta, Long::sum);
+                    adjustmentCount++;
+                    adjustmentSum += delta;
+                }
+            }
+            // origin-day net = (what was posted directly to the day) + (adjustments that originated from it)
+            Set<LocalDate> days = new TreeSet<>(rowTotal.keySet());
+            days.addAll(originAdj.keySet());
+            for (Oracle.DayKey k : oracle.originNet.keySet()) {
+                if (k.store().equals(store)) days.add(k.day());
+            }
+            long ledgerStoreNet = 0;
+            for (LocalDate day : days) {
+                long direct = rowTotal.getOrDefault(day, 0L) - appliedSum.getOrDefault(day, 0L);
+                long ledger = direct + originAdj.getOrDefault(day, 0L);
+                long expected = oracle.originNet.getOrDefault(new Oracle.DayKey(store, day), 0L);
+                ledgerStoreNet += ledger;
+                compared++;
+                if (ledger != expected) {
+                    mismatches++;
+                    if (samples.size() < 8) {
+                        samples.add(store + " " + day + ": ledger=" + ledger + " oracle=" + expected
+                                + " (diff " + (ledger - expected) + ")");
+                    }
+                }
+            }
+            long expectedStore = oracle.storeNet.getOrDefault(store, 0L);
+            long apiNet = totals.body().path("netTotalMinor").asLong();
+            if (apiNet != expectedStore || ledgerStoreNet != expectedStore) {
+                storeMismatch++;
+                samples.add(store + " store total: api=" + apiNet + " oracle=" + expectedStore);
+            }
+        }
+        add("1", "Store-day checksum vs independent oracle",
+                mismatches == 0 && storeMismatch == 0 && apiErrors == 0,
+                compared + " store-days compared, " + mismatches + " discrepancies (0 minor units)"
+                        + (samples.isEmpty() ? "" : "; " + samples));
+
+        // ---- invariant 3: day-close immutability
+        long closedChecked = 0, mutated = 0, lateAdjustmentsOnClosedOrigins = 0;
+        List<String> bad = new ArrayList<>();
+        for (ChaosLoadRunner.CloseRecord c : run.closes.values()) {
+            JsonNode now = dayViews.get(c.store() + "|" + c.day());
+            closedChecked++;
+            if (now == null || !"CLOSED".equals(now.path("status").asText())
+                    || now.path("totalMinor").asLong() != c.totalMinor()
+                    || !now.path("closeHash").asText().equals(c.closeHash())) {
+                mutated++;
+                bad.add(c.store() + " " + c.day() + " at-close(total=" + c.totalMinor() + ",hash="
+                        + c.closeHash().substring(0, 8) + ") now=" + (now == null ? "missing" : now.toString()));
+            } else {
+                for (JsonNode a : now.path("adjustmentsOriginatingFromThisDay")) {
+                    lateAdjustmentsOnClosedOrigins++;
+                }
+            }
+        }
+        boolean closedOk = run.closeFailures.sum() == 0 && closedChecked == (long) workload.stores().size() * 2
+                && mutated == 0 && lateAdjustmentsOnClosedOrigins > 0;
+        add("3", "Day-close immutability (late events -> adjustments only)", closedOk,
+                closedChecked + " closed store-days: " + mutated + " mutated; " + lateAdjustmentsOnClosedOrigins
+                        + " post-close events booked as forward adjustments (Σ=" + adjustmentSum
+                        + " minor over " + adjustmentCount + " adjustments); live reads saw "
+                        + run.closedDayMutationsObserved.sum() + " closed-day changes"
+                        + (bad.isEmpty() ? "" : "; " + bad)
+                        + (lateAdjustmentsOnClosedOrigins == 0 ? "; scenario not exercised!" : ""));
+    }
+
+    // ------------------------------------------------------------------ 2: read isolation under load
+
+    private void checkReadIsolation() {
+        long errors = run.reads5xx.sum() + run.readsIoError.sum() + run.readsOtherStatus.sum();
+        boolean pass = errors == 0 && run.partialBatchObservations.sum() == 0
+                && run.nonMonotonicObservations.sum() == 0 && run.readsCompleted.sum() > 0;
+        add("2", "Read isolation under " + cfg.readRps() + " RPS load", pass,
+                String.format("%d reads in %.0fs (%.1f/s), %d probe-total samples; HTTP 5xx=%d, I/O errors=%d, "
+                                + "partial-batch observations=%d, non-monotonic=%d%s",
+                        run.readsCompleted.sum(), run.readSeconds, run.readsCompleted.sum() / Math.max(1, run.readSeconds),
+                        run.probeReads.sum(), run.reads5xx.sum(), run.readsIoError.sum(),
+                        run.partialBatchObservations.sum(), run.nonMonotonicObservations.sum(),
+                        run.readViolations.isEmpty() ? "" : "; e.g. " + run.readViolations.peek()));
+    }
+
+    // ------------------------------------------------------------------ 4: gift cards
+
+    private void checkGiftCards() {
+        long cards = 0, overdrawn = 0, onlineAppliedTotal = 0, onlineDeclined = 0, offlineTotal = 0, maxOverspend = 0;
+        long violations = 0;
+        Set<String> expectedOverdrawn = new TreeSet<>();
+        List<String> bad = new ArrayList<>();
+        for (Map.Entry<String, Oracle.GiftExpect> en : oracle.gifts.entrySet()) {
+            String card = en.getKey();
+            Oracle.GiftExpect g = en.getValue();
+            HttpApi.Resp r = api.get("/api/v1/gift-cards/" + card, t);
+            cards++;
+            if (!r.ok()) {
+                violations++;
+                bad.add(card + " HTTP " + r.status());
+                continue;
+            }
+            long balance = r.body().path("balanceMinor").asLong();
+            String status = r.body().path("status").asText();
+            long onlineApplied = 0, shortfall = 0, offlineApplied = 0;
+            int offlineRows = 0, onlineRows = 0;
+            Set<String> offlineSeen = new HashSet<>();
+            for (JsonNode row : r.body().path("redemptions")) {
+                boolean applied = "APPLIED".equals(row.path("outcome").asText());
+                if ("ONLINE".equals(row.path("mode").asText())) {
+                    onlineRows++;
+                    if (applied) {
+                        onlineApplied += row.path("amountMinor").asLong();
+                        if (row.path("shortfallMinor").asLong() != 0) violations++;     // online never creates a deficit
+                    } else {
+                        onlineDeclined++;
+                    }
+                } else {
+                    offlineRows++;
+                    if (applied) {
+                        offlineApplied += row.path("amountMinor").asLong();
+                        offlineSeen.add(row.path("eventId").asText());
+                    }
+                    shortfall += row.path("shortfallMinor").asLong();
+                }
+            }
+            long overspend = Math.max(0, -balance);
+            maxOverspend = Math.max(maxOverspend, overspend);
+            offlineTotal += g.offlineTotal;
+            onlineAppliedTotal += onlineApplied;
+            boolean ok = onlineApplied <= g.loadTotal                                   // zero online overspend
+                    && balance == g.loadTotal - g.offlineTotal - onlineApplied          // exact conservation
+                    && offlineApplied == g.offlineTotal && offlineRows == g.offlineEvents.size()  // all offline accepted
+                    && onlineRows == g.onlineEvents.size()                              // every online attempt recorded once
+                    && overspend <= (long) g.offlineTerminals.size() * TerminalSimulator.OFFLINE_CAP_MINOR
+                    && shortfall == overspend                                            // shortfalls add up to the deficit
+                    && (balance < 0 ? "OVERDRAWN" : "ACTIVE").equals(status)            // 100% flagged
+                    && r.body().path("offlineCapMinor").asLong() == TerminalSimulator.OFFLINE_CAP_MINOR;
+            if (balance < 0) {
+                overdrawn++;
+                expectedOverdrawn.add(card);
+            }
+            if (!ok) {
+                violations++;
+                if (bad.size() < 6) {
+                    bad.add(card + " balance=" + balance + " status=" + status + " load=" + g.loadTotal + " offline="
+                            + g.offlineTotal + "/" + offlineApplied + " onlineApplied=" + onlineApplied + " shortfall="
+                            + shortfall + " terminals=" + g.offlineTerminals.size());
+                }
+            }
+        }
+        // operator exceptions list must contain exactly the overdrawn cards of this run
+        HttpApi.Resp ex = api.get("/api/v1/exceptions", t);
+        Set<String> reported = new TreeSet<>();
+        if (ex.ok()) {
+            for (JsonNode c : ex.body().path("overdrawnGiftCards")) {
+                String id = c.path("cardId").asText();
+                if (id.startsWith(cfg.runId() + "-")) reported.add(id);
+            }
+        }
+        boolean flagged = ex.ok() && reported.equals(expectedOverdrawn);
+        add("4", "Gift-card overspend bound (zero online overspend)", violations == 0 && flagged,
+                cards + " cards: " + onlineAppliedTotal + " minor redeemed online (" + onlineDeclined
+                        + " racing redemptions declined), " + offlineTotal + " offline accepted; " + overdrawn
+                        + " overdrawn, max overspend " + maxOverspend + " (limit = offline terminals x "
+                        + TerminalSimulator.OFFLINE_CAP_MINOR + "); overdrawn flagged " + reported.size() + "/"
+                        + expectedOverdrawn.size() + "; violations=" + violations + (bad.isEmpty() ? "" : " " + bad));
+    }
+
+    // ------------------------------------------------------------------ extras
+
+    private void checkLoyalty() {
+        long customers = 0, bad = 0, negative = 0;
+        List<String> samples = new ArrayList<>();
+        for (Map.Entry<String, long[]> en : oracle.loyalty.entrySet()) {
+            customers++;
+            HttpApi.Resp r = api.get("/api/v1/loyalty/" + en.getKey(), t);
+            long p = en.getValue()[0], n = en.getValue()[1];
+            String policy = p - n < 0 ? "FROZEN_NEGATIVE" : "ACTIVE";
+            if (p - n < 0) negative++;
+            if (!r.ok() || r.body().path("pTotal").asLong() != p || r.body().path("nTotal").asLong() != n
+                    || r.body().path("netBalance").asLong() != p - n
+                    || !policy.equals(r.body().path("policyStatus").asText())) {
+                bad++;
+                if (samples.size() < 3) samples.add(en.getKey() + " expected P=" + p + " N=" + n + " got " + r.raw());
+            }
+        }
+        add("+", "Loyalty PN-counter convergence", bad == 0,
+                customers + " accounts (" + negative + " ended negative/FROZEN, " + (customers - negative)
+                        + " ACTIVE), " + bad + " mismatches vs oracle" + (samples.isEmpty() ? "" : " " + samples));
+    }
+
+    private void checkExceptions() {
+        HttpApi.Resp ex = api.get("/api/v1/exceptions", t);
+        long unresolved = 0;
+        if (ex.ok()) {
+            for (JsonNode p : ex.body().path("unresolvedParkedReturns")) {
+                if (p.path("refTxnId").asText().startsWith(cfg.runId() + "-")) unresolved++;
+            }
+        }
+        add("+", "Every parked VOID/RETURN resolved", ex.ok() && unresolved == 0,
+                unresolved + " unresolved parked rows for this run; " + run.parkedSum.sum()
+                        + " events were parked on arrival (void/return before sale)");
+        long expectedUnique = workload.uniqueEvents().size();
+        boolean exact = run.batchesLost.sum() == 0 && run.closeFailures.sum() == 0
+                && (cfg.chaos() ? run.acceptedSum.sum() <= expectedUnique : run.acceptedSum.sum() == expectedUnique);
+        add("+", "Exactly-once ingestion, zero lost batches", exact,
+                "sent " + workload.sentEvents() + " events in " + run.batchesOk.sum() + " batches: accepted "
+                        + run.acceptedSum.sum() + " (unique=" + expectedUnique + "), duplicates skipped "
+                        + run.duplicateSum.sum() + ", lost batches=" + run.batchesLost.sum()
+                        + ", client retries=" + api.retries.sum()
+                        + (run.lostBatchErrors.isEmpty() ? "" : "; " + run.lostBatchErrors.peek()));
+    }
+
+    // ------------------------------------------------------------------ 5: rebuild
+
+    private void checkRebuild() {
+        Duration longT = Duration.ofMinutes(25);
+        HttpApi.Resp snap = api.postWithRetry("/api/v1/admin/snapshots", null, longT, 3);
+        // A small tail AFTER the snapshot, so "snapshot + tail replay" does real work (state differs from the snapshot).
+        HttpApi.Resp tail = api.postWithRetry("/api/v1/events/batch", tailBatchJson(), Duration.ofSeconds(60), 30);
+        HttpApi.Resp full = api.post("/api/v1/admin/rebuild?useSnapshot=false", null, longT);
+        HttpApi.Resp viaSnap = api.post("/api/v1/admin/rebuild?useSnapshot=true", null, longT);
+        if (!snap.ok() || !tail.ok() || !full.ok() || !viaSnap.ok()) {
+            add("5", "Deterministic rebuild SHA-256 proof", false, "snapshot=" + snap.status() + " tail=" + tail.status()
+                    + " full=" + full.status() + " viaSnapshot=" + viaSnap.status() + " " + ChaosLoadRunner.abbreviate(
+                    !snap.ok() ? snap.raw() : !tail.ok() ? tail.raw() : !full.ok() ? full.raw() : viaSnap.raw()));
+            return;
+        }
+        String s = snap.body().path("stateHash").asText();
+        String b1 = full.body().path("beforeHash").asText(), a1 = full.body().path("afterHash").asText();
+        String b2 = viaSnap.body().path("beforeHash").asText(), a2 = viaSnap.body().path("afterHash").asText();
+        long tailEvents = tail.body().path("acceptedCount").asLong();
+        boolean identical = b1.equals(a1) && a1.equals(b2) && b2.equals(a2);
+        boolean pass = full.body().path("matched").asBoolean() && viaSnap.body().path("matched").asBoolean()
+                && identical && s.length() == 64 && !s.equals(b1)            // tail really changed the state
+                && viaSnap.body().path("eventsReplayed").asLong() == tailEvents;
+        add("5", "Deterministic rebuild SHA-256 proof", pass,
+                "snapshot@" + snap.body().path("asOfGlobalPos").asLong() + " " + s.substring(0, 16) + "…, then " + tailEvents
+                        + " tail events -> live state " + b1.substring(0, 16) + "…; full rebuild replayed "
+                        + full.body().path("eventsReplayed").asLong() + " events -> " + a1.substring(0, 16) + "… matched="
+                        + full.body().path("matched").asBoolean() + "; snapshot+tail rebuild replayed "
+                        + viaSnap.body().path("eventsReplayed").asLong() + " events -> " + a2.substring(0, 16)
+                        + "… matched=" + viaSnap.body().path("matched").asBoolean() + "; before/after digests of every "
+                        + "rebuild " + (identical ? "identical" : "DIFFER"));
+    }
+
+    private String tailBatchJson() {
+        var m = api.mapper;
+        var root = m.createObjectNode();
+        root.put("batchId", java.util.UUID.randomUUID().toString());
+        var arr = root.putArray("events");
+        String store = cfg.runId() + "-TAIL";
+        for (int i = 0; i < 40; i++) {
+            arr.add(tailEvent(m, store, i + 1, m.createObjectNode().put("type", "SALE")
+                    .put("txnId", store + "-T" + i).put("amountMinor", 1000 + i)));
+        }
+        for (int i = 0; i < 5; i++) {
+            arr.add(tailEvent(m, store, 41 + i, m.createObjectNode().put("type", "VOID").put("refTxnId", store + "-T" + i)));
+        }
+        return root.toString();
+    }
+
+    private static com.fasterxml.jackson.databind.node.ObjectNode tailEvent(
+            com.fasterxml.jackson.databind.ObjectMapper m, String store, int seq,
+            com.fasterxml.jackson.databind.node.ObjectNode payload) {
+        var e = m.createObjectNode();
+        e.put("eventId", java.util.UUID.randomUUID().toString());
+        e.put("storeId", store);
+        e.put("terminalId", store + "-T1");
+        e.put("seq", seq);
+        e.put("occurredAt", "2026-03-11T10:00:00Z");
+        e.set("payload", payload);
+        return e;
+    }
+}

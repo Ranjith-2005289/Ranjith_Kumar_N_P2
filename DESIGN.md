@@ -54,7 +54,7 @@ Java 21 · Spring Boot 3.4 · PostgreSQL 16 · Flyway · Docker Compose. All mon
 
 ## 4. Consistency Model
 
-- **Atomic batch:** one `@Transactional(isolation = SERIALIZABLE)` per batch (`BatchTransactionalProcessor`); `BatchIngestionService` retries the whole transaction on `40001`/`40P01` (≤ 8, jittered) and the API returns **503 + Retry-After** if retries are exhausted. A batch is applied entirely or not at all.
+- **Atomic batch:** one `@Transactional(isolation = SERIALIZABLE)` per batch (`BatchTransactionalProcessor`); `BatchIngestionService` retries the whole transaction on `40001`/`40P01` (≤ 20, exponential full-jitter backoff capped at 500 ms) and the API returns **503 + Retry-After** if retries are exhausted. A batch is applied entirely or not at all.
 - **Readers (50 RPS):** every query runs in one `REPEATABLE READ` read-only transaction (a single snapshot), so a response never mixes two batches or half of one.
 - **Lock ordering:** each batch first ensures and locks all touched gift cards `ORDER BY card_id FOR UPDATE`, avoiding card deadlocks; day rows lock on demand (deadlocks are retried).
 - **Advisory lock:** ingestion takes `pg_advisory_xact_lock_shared(K)`; snapshot and rebuild take `pg_advisory_xact_lock(K)` (exclusive). `BIGSERIAL` values commit out of order, so without this a snapshot at `max(global_pos)` could miss an uncommitted lower-position event. Cost: ingestion pauses during a snapshot/rebuild.
@@ -76,6 +76,7 @@ Java 21 · Spring Boot 3.4 · PostgreSQL 16 · Flyway · Docker Compose. All mon
 
 - **PostgreSQL as event store *and* projection DB (no Kafka):** event append and projection update commit in one ACID transaction, eliminating dual writes and outbox/exactly-once-across-systems work, and fitting the single-node Docker deployment at 50 RPS. Cost: a single write bottleneck and no independent consumers; `global_pos` leaves a clean CDC/Kafka path.
 - **Offline cap: $25 (`2500`) per offline redemption/terminal, not a global guarantee.** Each offline terminal enforces the cap locally and cannot see other stores, so two stores can each approve $25 on a $30 card. We accept both (the customer already left with the goods): worst-case loss is *(offline stores × cap)* per card, surfaced as `OVERDRAWN` with the exact `shortfall_minor`. Lower cap ⇒ less fraud exposure but more declined legitimate offline purchases; higher ⇒ the reverse. `offline_cap_minor` is per card and configurable.
+- **Nginx ejection tuning (found by the harness):** `http_503` in `proxy_next_upstream` makes nginx count an app-level 503 (contention) as an upstream failure; with `max_fails=2` a burst ejected *both* healthy replicas ("no live upstreams" 502s). Now `max_fails=10`, plus app retries 20x so 503 is rare. `/api/v1/admin/` has a 30-min timeout and no failover (rebuilds must not be re-sent).
 - **Cut:** auth beyond network isolation, multi-currency, multi-region, partitioned `event_log`, per-store time zones (one zone, `ledger.store-zone`), streaming rebuild (replay is loaded in memory).
 
 ## 7. API (ISP-split controllers)
@@ -84,3 +85,7 @@ Java 21 · Spring Boot 3.4 · PostgreSQL 16 · Flyway · Docker Compose. All mon
 - **Read:** `GET /api/v1/stores/{id}/days/{day}`, `/stores/{id}/totals`, `/transactions/{id}`, `/gift-cards/{id}`, `/loyalty/{id}`, `/exceptions`.
 - **Admin:** `POST /stores/{id}/days/{day}/close`, `POST /admin/snapshots`, `POST /admin/rebuild?useSnapshot=`.
 - **Errors (RFC 7807):** 400 validation/malformed, 404 unknown id, 409 domain conflict, 503 retries exhausted.
+
+## 8. Verification Harness (`harness/`, standalone Java 21, HTTP only)
+
+`./harness/run_harness.sh [--chaos]`: generates 100,000 events (88,000 unique + 12% exact duplicates; shuffled over 48 h, 3% orphan returns, voids before sales, 20 store outages, 40 gift cards raced offline x2–5 stores and online, loyalty accounts driven negative and back), replays them via simulated terminals (local $25 cap) with 8 concurrent writers, a 50 RPS reader loop, mid-run day closes, a mid-run snapshot and optional replica kill; then an independent in-memory oracle checks store-day totals to the minor unit, day-close immutability, read isolation (atomic probe batches), gift-card bounds and the rebuild SHA-256 proof. Exit code 0 only if all pass.
