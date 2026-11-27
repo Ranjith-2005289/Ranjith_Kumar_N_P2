@@ -44,4 +44,20 @@ public class JdbcParkedReturnRepository implements ParkedReturnRepository {
         Long n = jdbc.queryForObject("SELECT COUNT(*) FROM parked_returns WHERE resolved_at IS NULL", Long.class);
         return n == null ? 0 : n;
     }
+
+    @Override
+    public boolean existsByEventId(UUID eventId) {
+        Boolean b = jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM parked_returns WHERE event_id = ?)", Boolean.class, eventId);
+        return Boolean.TRUE.equals(b);
+    }
+
+    @Override
+    public List<ParkedRow> findAllUnresolved() {
+        return jdbc.query("""
+                SELECT event_id, ref_txn_id, store_id, kind, amount_minor, occurred_at
+                FROM parked_returns WHERE resolved_at IS NULL ORDER BY occurred_at, event_id
+                """, (rs, i) -> new ParkedRow(rs.getObject("event_id", UUID.class), rs.getString("ref_txn_id"),
+                rs.getString("store_id"), Kind.valueOf(rs.getString("kind")), rs.getLong("amount_minor"),
+                Jdbc.instant(rs, "occurred_at")));
+    }
 }

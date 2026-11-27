@@ -33,3 +33,7 @@ management:
     health:
       probes:
         enabled: true
+
+ledger:
+  instance-id: ${INSTANCE_ID:local}
+  store-zone: UTC

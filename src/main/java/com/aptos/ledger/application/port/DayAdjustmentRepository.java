@@ -14,4 +14,6 @@ public interface DayAdjustmentRepository {
     List<DayAdjustment> findByStore(String storeId);
 
     List<DayAdjustment> findByAppliedDay(String storeId, LocalDate appliedDay);
+
+    List<DayAdjustment> findByOriginDay(String storeId, LocalDate originDay);
 }

@@ -3,6 +3,7 @@ package com.aptos.ledger.application.port;
 import com.aptos.ledger.domain.StoreDayStatus;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.List;
 import java.util.Optional;
 
 public interface StoreDayRepository {
@@ -25,4 +26,6 @@ public interface StoreDayRepository {
     boolean existsClosedAfter(String storeId, LocalDate day);
 
     void close(String storeId, LocalDate businessDay, Instant closedAt, String closeHash);
+
+    List<StoreDayRow> findByStore(String storeId);
 }

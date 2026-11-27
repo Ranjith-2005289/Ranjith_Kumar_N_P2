@@ -83,4 +83,9 @@ public class JdbcStoreDayRepository implements StoreDayRepository {
                 WHERE store_id = ? AND business_day = ? AND status = 'OPEN'
                 """, Jdbc.ts(closedAt), closeHash, storeId, day);
     }
+
+    @Override
+    public java.util.List<StoreDayRow> findByStore(String storeId) {
+        return jdbc.query("SELECT * FROM store_days WHERE store_id = ? ORDER BY business_day", MAPPER, storeId);
+    }
 }

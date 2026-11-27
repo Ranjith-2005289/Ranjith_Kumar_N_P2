@@ -42,22 +42,24 @@ public class JdbcEventStoreRepository implements EventStoreRepository {
         return n == 1;
     }
 
+    private static final String BASE_SELECT = """
+            SELECT event_id, batch_id, store_id, terminal_id, seq, occurred_at, payload::text AS payload FROM event_log""";
+
+    private EventEnvelope<? extends PosEvent> mapRow(java.sql.ResultSet rs, int i) throws java.sql.SQLException {
+        try {
+            PosEvent payload = mapper.readValue(rs.getString("payload"), PosEvent.class);
+            return new EventEnvelope<>(
+                    rs.getObject("event_id", UUID.class), rs.getObject("batch_id", UUID.class),
+                    rs.getString("store_id"), rs.getString("terminal_id"), rs.getLong("seq"),
+                    Jdbc.instant(rs, "occurred_at"), payload);
+        } catch (JsonProcessingException ex) {
+            throw new IllegalStateException("Corrupt event payload " + rs.getString("event_id"), ex);
+        }
+    }
+
     @Override
     public List<EventEnvelope<? extends PosEvent>> fetchAllOrderedByGlobalPos(long afterGlobalPos) {
-        return jdbc.query("""
-                SELECT event_id, batch_id, store_id, terminal_id, seq, occurred_at, payload::text AS payload
-                FROM event_log WHERE global_pos > ? ORDER BY global_pos ASC
-                """, (rs, i) -> {
-            try {
-                PosEvent payload = mapper.readValue(rs.getString("payload"), PosEvent.class);
-                return (EventEnvelope<? extends PosEvent>) new EventEnvelope<>(
-                        rs.getObject("event_id", UUID.class), rs.getObject("batch_id", UUID.class),
-                        rs.getString("store_id"), rs.getString("terminal_id"), rs.getLong("seq"),
-                        Jdbc.instant(rs, "occurred_at"), payload);
-            } catch (JsonProcessingException ex) {
-                throw new IllegalStateException("Corrupt event payload " + rs.getString("event_id"), ex);
-            }
-        }, afterGlobalPos);
+        return jdbc.query(BASE_SELECT + " WHERE global_pos > ? ORDER BY global_pos ASC", this::mapRow, afterGlobalPos);
     }
 
     @Override
@@ -70,5 +72,11 @@ public class JdbcEventStoreRepository implements EventStoreRepository {
     public long count() {
         Long n = jdbc.queryForObject("SELECT COUNT(*) FROM event_log", Long.class);
         return n == null ? 0 : n;
+    }
+
+    @Override
+    public List<EventEnvelope<? extends PosEvent>> findForTransaction(String txnId) {
+        return jdbc.query(BASE_SELECT + " WHERE payload->>'txnId' = ? OR payload->>'refTxnId' = ? ORDER BY global_pos",
+                this::mapRow, txnId, txnId);
     }
 }

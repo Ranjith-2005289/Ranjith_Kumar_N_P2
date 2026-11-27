@@ -42,7 +42,7 @@ public class BatchIngestionService {
         }
     }
 
-    static boolean isRetryable(Throwable t) {
+    public static boolean isRetryable(Throwable t) {
         for (Throwable c = t; c != null; c = c.getCause()) {
             if (c instanceof ConcurrencyFailureException) {
                 return true;

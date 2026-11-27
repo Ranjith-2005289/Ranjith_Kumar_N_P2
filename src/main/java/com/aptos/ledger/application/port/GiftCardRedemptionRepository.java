@@ -16,4 +16,6 @@ public interface GiftCardRedemptionRepository {
     void insert(RedemptionRow row);
 
     List<RedemptionRow> findByCard(String cardId);
+
+    List<RedemptionRow> findByFlag(String flag);
 }

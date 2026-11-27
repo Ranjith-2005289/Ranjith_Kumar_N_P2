@@ -76,11 +76,7 @@ class LedgerWorkedExamplesTest extends AbstractPostgresTest {
 
     @BeforeEach
     void cleanDatabase() {
-        // event_log is append-only by trigger; the test harness (superuser) disables it just for the reset.
-        jdbc.execute("ALTER TABLE event_log DISABLE TRIGGER USER");
-        jdbc.execute("TRUNCATE event_log, transactions, parked_returns, store_days, day_adjustments, gift_cards, "
-                + "gift_card_redemptions, loyalty_accounts, ledger_snapshots RESTART IDENTITY CASCADE");
-        jdbc.execute("ALTER TABLE event_log ENABLE TRIGGER USER");
+        resetDatabase(jdbc);
         seq = 0;
     }
 

@@ -18,4 +18,6 @@ public interface GiftCardRepository {
     void lockAllForUpdate(Collection<String> sortedCardIds);
 
     void save(GiftCard card);
+
+    java.util.List<GiftCard> findByStatus(com.aptos.ledger.domain.GiftCardStatus status);
 }

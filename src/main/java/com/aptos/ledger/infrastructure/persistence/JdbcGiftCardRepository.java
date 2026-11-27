@@ -60,4 +60,9 @@ public class JdbcGiftCardRepository implements GiftCardRepository {
                 WHERE card_id = ?
                 """, c.balanceMinor(), c.offlineSpentMinor(), c.status().name(), c.cardId());
     }
+
+    @Override
+    public java.util.List<GiftCard> findByStatus(GiftCardStatus status) {
+        return jdbc.query("SELECT * FROM gift_cards WHERE status = ? ORDER BY card_id", MAPPER, status.name());
+    }
 }

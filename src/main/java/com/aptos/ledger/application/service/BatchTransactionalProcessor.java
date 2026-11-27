@@ -4,10 +4,13 @@ import com.aptos.ledger.application.handler.EventHandlerRegistry;
 import com.aptos.ledger.application.port.EventStoreRepository;
 import com.aptos.ledger.application.port.GiftCardRepository;
 import com.aptos.ledger.application.port.LedgerLockRepository;
+import com.aptos.ledger.application.port.ParkedReturnRepository;
 import com.aptos.ledger.domain.EventEnvelope;
 import com.aptos.ledger.domain.PosEvent;
 import com.aptos.ledger.domain.PosEvent.GiftCardLoadEvent;
 import com.aptos.ledger.domain.PosEvent.GiftCardRedeemEvent;
+import com.aptos.ledger.domain.PosEvent.ReturnEvent;
+import com.aptos.ledger.domain.PosEvent.VoidEvent;
 import java.util.List;
 import java.util.SortedSet;
 import java.util.TreeSet;
@@ -26,13 +29,16 @@ public class BatchTransactionalProcessor {
     private final EventHandlerRegistry registry;
     private final GiftCardRepository giftCards;
     private final LedgerLockRepository ledgerLock;
+    private final ParkedReturnRepository parkedReturns;
 
     public BatchTransactionalProcessor(EventStoreRepository eventStore, EventHandlerRegistry registry,
-                                       GiftCardRepository giftCards, LedgerLockRepository ledgerLock) {
+                                       GiftCardRepository giftCards, LedgerLockRepository ledgerLock,
+                                       ParkedReturnRepository parkedReturns) {
         this.eventStore = eventStore;
         this.registry = registry;
         this.giftCards = giftCards;
         this.ledgerLock = ledgerLock;
+        this.parkedReturns = parkedReturns;
     }
 
     @Transactional(isolation = Isolation.SERIALIZABLE)
@@ -53,6 +59,7 @@ public class BatchTransactionalProcessor {
 
         int applied = 0;
         int duplicates = 0;
+        int parked = 0;
         for (EventEnvelope<? extends PosEvent> env : batch) {
             if (!eventStore.insertIfAbsent(env)) {
                 duplicates++;       // duplicate: skip ALL side effects
@@ -60,7 +67,11 @@ public class BatchTransactionalProcessor {
             }
             registry.dispatch(env);
             applied++;
+            if ((env.payload() instanceof VoidEvent || env.payload() instanceof ReturnEvent)
+                    && parkedReturns.existsByEventId(env.eventId())) {
+                parked++;
+            }
         }
-        return new BatchResult(batch.get(0).batchId(), batch.size(), applied, duplicates);
+        return new BatchResult(batch.get(0).batchId(), batch.size(), applied, duplicates, parked);
     }
 }

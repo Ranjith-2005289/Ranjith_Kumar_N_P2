@@ -41,4 +41,10 @@ public class JdbcDayAdjustmentRepository implements DayAdjustmentRepository {
         return jdbc.query("SELECT * FROM day_adjustments WHERE store_id = ? AND applied_day = ? ORDER BY source_event_id",
                 MAPPER, storeId, appliedDay);
     }
+
+    @Override
+    public List<DayAdjustment> findByOriginDay(String storeId, LocalDate originDay) {
+        return jdbc.query("SELECT * FROM day_adjustments WHERE store_id = ? AND origin_day = ? ORDER BY source_event_id",
+                MAPPER, storeId, originDay);
+    }
 }

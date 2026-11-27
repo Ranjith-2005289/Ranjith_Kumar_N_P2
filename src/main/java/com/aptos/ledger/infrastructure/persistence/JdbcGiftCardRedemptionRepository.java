@@ -35,4 +35,14 @@ public class JdbcGiftCardRedemptionRepository implements GiftCardRedemptionRepos
                         rs.getLong("shortfall_minor"), rs.getString("reason"), rs.getString("flag"),
                         Jdbc.instant(rs, "occurred_at")), cardId);
     }
+
+    @Override
+    public List<RedemptionRow> findByFlag(String flag) {
+        return jdbc.query("SELECT * FROM gift_card_redemptions WHERE flag = ? ORDER BY occurred_at, event_id",
+                (rs, i) -> new RedemptionRow(rs.getObject("event_id", UUID.class), rs.getString("card_id"),
+                        rs.getString("store_id"), rs.getLong("amount_minor"), RedemptionMode.valueOf(rs.getString("mode")),
+                        Outcome.valueOf(rs.getString("outcome")), rs.getLong("applied_minor"),
+                        rs.getLong("shortfall_minor"), rs.getString("reason"), rs.getString("flag"),
+                        Jdbc.instant(rs, "occurred_at")), flag);
+    }
 }
