@@ -1,12 +1,16 @@
 package com.aptos.ledger.domain;
 
+import java.util.Objects;
+
 /**
  * Gift card aggregate.
  * <ul>
  *   <li>Online redemption is linearizable (caller holds the row lock): never overspends.</li>
- *   <li>Offline redemption was already approved at the terminal, so it is applied in full but
- *       bounded: cumulative offline spend &le; {@code offlineCapMinor}, hence balance &ge; {@code -offlineCapMinor}
- *       (given a non-negative starting balance).</li>
+ *   <li>Offline redemption was already approved at a terminal (the customer left with the goods), so it is
+ *       <b>always accepted</b>. Several offline stores may each legitimately spend up to the per-terminal cap
+ *       during one outage, so the balance can go negative; the uncovered amount is the shortfall and the card is
+ *       flagged {@link GiftCardStatus#OVERDRAWN}. A single offline redemption above the cap is accepted but
+ *       flagged as a policy violation ({@link RedemptionOutcome#capExceeded()}).</li>
  * </ul>
  */
 public class GiftCard {
@@ -20,21 +24,22 @@ public class GiftCard {
     private GiftCardStatus status;
 
     public GiftCard(String cardId, long balanceMinor) {
-        this(cardId, balanceMinor, DEFAULT_OFFLINE_CAP_MINOR, 0, balanceMinor < 0 ? GiftCardStatus.OVERDRAWN : GiftCardStatus.ACTIVE);
+        this(cardId, balanceMinor, DEFAULT_OFFLINE_CAP_MINOR, 0,
+                balanceMinor < 0 ? GiftCardStatus.OVERDRAWN : GiftCardStatus.ACTIVE);
     }
 
     public GiftCard(String cardId, long balanceMinor, long offlineCapMinor, long offlineSpentMinor, GiftCardStatus status) {
         if (cardId == null || cardId.isBlank()) {
             throw new IllegalArgumentException("cardId must not be blank");
         }
-        if (offlineCapMinor < 0 || offlineSpentMinor < 0 || offlineSpentMinor > offlineCapMinor) {
+        if (offlineCapMinor < 0 || offlineSpentMinor < 0) {
             throw new IllegalArgumentException("invalid offline cap/spent: " + offlineSpentMinor + "/" + offlineCapMinor);
         }
         this.cardId = cardId;
         this.balanceMinor = balanceMinor;
         this.offlineCapMinor = offlineCapMinor;
         this.offlineSpentMinor = offlineSpentMinor;
-        this.status = java.util.Objects.requireNonNull(status, "status");
+        this.status = Objects.requireNonNull(status, "status");
     }
 
     public void load(long amountMinor) {
@@ -45,13 +50,13 @@ public class GiftCard {
         }
     }
 
-    /** Linearizable online redemption; zero overspend. */
+    /** Linearizable online redemption; zero overspend. Declined while OVERDRAWN (balance is negative). */
     public RedemptionOutcome redeemOnline(long amountMinor) {
         requirePositive(amountMinor);
         if (status == GiftCardStatus.BLOCKED) {
-            throw new IllegalStateException("Gift card " + cardId + " is BLOCKED");
+            throw new GiftCardBlockedException(cardId);
         }
-        if (balanceMinor < amountMinor) {
+        if (status == GiftCardStatus.OVERDRAWN || balanceMinor < amountMinor) {
             throw new InsufficientFundsException(cardId, balanceMinor, amountMinor);
         }
         balanceMinor -= amountMinor;
@@ -59,28 +64,20 @@ public class GiftCard {
     }
 
     /**
-     * Applies an already-approved offline redemption. Balance may go down to {@code -offlineCapMinor};
-     * the portion not backed by real balance is reported as {@code shortfallMinor} and the card is
-     * flagged {@link GiftCardStatus#OVERDRAWN}.
-     *
-     * @throws OfflineCapExceededException if cumulative offline spend would exceed the cap
+     * Applies an already-approved offline redemption. Never rejects. {@code appliedMinor} is the part covered by
+     * real balance, {@code shortfallMinor} the exact deficit this redemption added.
      */
     public RedemptionOutcome recordOfflineRedemption(long amountMinor) {
         requirePositive(amountMinor);
-        if (status == GiftCardStatus.BLOCKED) {
-            throw new IllegalStateException("Gift card " + cardId + " is BLOCKED");
-        }
-        if (offlineSpentMinor + amountMinor > offlineCapMinor) {
-            throw new OfflineCapExceededException(cardId, offlineSpentMinor, amountMinor, offlineCapMinor);
-        }
+        boolean capExceeded = amountMinor > offlineCapMinor;
         long backed = Math.min(amountMinor, Math.max(balanceMinor, 0));
         long shortfall = amountMinor - backed;
-        balanceMinor -= amountMinor;
-        offlineSpentMinor += amountMinor;
-        if (balanceMinor < 0) {
+        balanceMinor = Math.subtractExact(balanceMinor, amountMinor);
+        offlineSpentMinor = Math.addExact(offlineSpentMinor, amountMinor);
+        if (balanceMinor < 0 && status == GiftCardStatus.ACTIVE) {
             status = GiftCardStatus.OVERDRAWN;
         }
-        return new RedemptionOutcome(backed, shortfall);
+        return new RedemptionOutcome(backed, shortfall, capExceeded);
     }
 
     /** Starts a new offline sync window. */

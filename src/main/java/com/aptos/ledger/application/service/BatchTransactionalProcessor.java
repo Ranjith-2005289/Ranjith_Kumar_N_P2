@@ -1,0 +1,66 @@
+package com.aptos.ledger.application.service;
+
+import com.aptos.ledger.application.handler.EventHandlerRegistry;
+import com.aptos.ledger.application.port.EventStoreRepository;
+import com.aptos.ledger.application.port.GiftCardRepository;
+import com.aptos.ledger.application.port.LedgerLockRepository;
+import com.aptos.ledger.domain.EventEnvelope;
+import com.aptos.ledger.domain.PosEvent;
+import com.aptos.ledger.domain.PosEvent.GiftCardLoadEvent;
+import com.aptos.ledger.domain.PosEvent.GiftCardRedeemEvent;
+import java.util.List;
+import java.util.SortedSet;
+import java.util.TreeSet;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+
+/**
+ * One atomic, SERIALIZABLE transaction per batch: readers either see the whole batch or none of it.
+ * Kept in its own bean so {@link BatchIngestionService} can retry through the transactional proxy.
+ */
+@Component
+public class BatchTransactionalProcessor {
+
+    private final EventStoreRepository eventStore;
+    private final EventHandlerRegistry registry;
+    private final GiftCardRepository giftCards;
+    private final LedgerLockRepository ledgerLock;
+
+    public BatchTransactionalProcessor(EventStoreRepository eventStore, EventHandlerRegistry registry,
+                                       GiftCardRepository giftCards, LedgerLockRepository ledgerLock) {
+        this.eventStore = eventStore;
+        this.registry = registry;
+        this.giftCards = giftCards;
+        this.ledgerLock = ledgerLock;
+    }
+
+    @Transactional(isolation = Isolation.SERIALIZABLE)
+    public BatchResult process(List<? extends EventEnvelope<? extends PosEvent>> batch) {
+        ledgerLock.lockShared();
+
+        // Lock every touched gift card up front in sorted order => no lock-order deadlocks between batches.
+        SortedSet<String> cardIds = new TreeSet<>();
+        for (EventEnvelope<? extends PosEvent> env : batch) {
+            switch (env.payload()) {
+                case GiftCardLoadEvent e -> cardIds.add(e.cardId());
+                case GiftCardRedeemEvent e -> cardIds.add(e.cardId());
+                default -> { }
+            }
+        }
+        cardIds.forEach(giftCards::ensureExists);
+        giftCards.lockAllForUpdate(cardIds);
+
+        int applied = 0;
+        int duplicates = 0;
+        for (EventEnvelope<? extends PosEvent> env : batch) {
+            if (!eventStore.insertIfAbsent(env)) {
+                duplicates++;       // duplicate: skip ALL side effects
+                continue;
+            }
+            registry.dispatch(env);
+            applied++;
+        }
+        return new BatchResult(batch.get(0).batchId(), batch.size(), applied, duplicates);
+    }
+}

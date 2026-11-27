@@ -1,0 +1,78 @@
+package com.aptos.ledger.application.handler;
+
+import com.aptos.ledger.application.port.GiftCardRedemptionRepository;
+import com.aptos.ledger.application.port.GiftCardRedemptionRepository.Outcome;
+import com.aptos.ledger.application.port.GiftCardRedemptionRepository.RedemptionRow;
+import com.aptos.ledger.application.port.GiftCardRepository;
+import com.aptos.ledger.domain.EventEnvelope;
+import com.aptos.ledger.domain.GiftCard;
+import com.aptos.ledger.domain.GiftCardBlockedException;
+import com.aptos.ledger.domain.GiftCardStatus;
+import com.aptos.ledger.domain.InsufficientFundsException;
+import com.aptos.ledger.domain.PosEvent.GiftCardRedeemEvent;
+import com.aptos.ledger.domain.RedemptionMode;
+import com.aptos.ledger.domain.RedemptionOutcome;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+
+@Component
+public class GiftCardRedeemHandler implements EventHandler<GiftCardRedeemEvent> {
+
+    private static final Logger log = LoggerFactory.getLogger(GiftCardRedeemHandler.class);
+
+    private final GiftCardRepository cards;
+    private final GiftCardRedemptionRepository redemptions;
+
+    public GiftCardRedeemHandler(GiftCardRepository cards, GiftCardRedemptionRepository redemptions) {
+        this.cards = cards;
+        this.redemptions = redemptions;
+    }
+
+    @Override
+    public Class<GiftCardRedeemEvent> supportedType() {
+        return GiftCardRedeemEvent.class;
+    }
+
+    @Override
+    public void handle(EventEnvelope<GiftCardRedeemEvent> env) {
+        GiftCardRedeemEvent e = env.payload();
+        cards.ensureExists(e.cardId());
+        GiftCard card = cards.findByIdForUpdate(e.cardId()).orElseThrow();
+
+        if (e.mode() == RedemptionMode.ONLINE) {
+            try {
+                RedemptionOutcome out = card.redeemOnline(e.amountMinor());
+                cards.save(card);
+                record(env, Outcome.APPLIED, out.appliedMinor(), 0, null, null);
+            } catch (InsufficientFundsException ex) {
+                record(env, Outcome.DECLINED, 0, 0, "INSUFFICIENT_FUNDS", null);
+            } catch (GiftCardBlockedException ex) {
+                record(env, Outcome.DECLINED, 0, 0, "CARD_BLOCKED", null);
+            }
+            return;
+        }
+
+        // OFFLINE: the customer already left with the goods, so it is always accepted.
+        GiftCardStatus before = card.status();
+        RedemptionOutcome out = card.recordOfflineRedemption(e.amountMinor());
+        cards.save(card);
+        String flag = out.capExceeded() ? RedemptionOutcome.CAP_EXCEEDED_FLAG : null;
+        record(env, Outcome.APPLIED, out.appliedMinor(), out.shortfallMinor(), null, flag);
+        if (flag != null) {
+            log.warn("ALERT policy violation {}: card {} offline redemption {} > cap {}", flag, card.cardId(),
+                    e.amountMinor(), card.offlineCapMinor());
+        }
+        if (card.status() == GiftCardStatus.OVERDRAWN && before != GiftCardStatus.OVERDRAWN) {
+            log.warn("ALERT gift card {} OVERDRAWN: balance {} (shortfall this redemption {})", card.cardId(),
+                    card.balanceMinor(), out.shortfallMinor());
+        }
+    }
+
+    private void record(EventEnvelope<GiftCardRedeemEvent> env, Outcome outcome, long applied, long shortfall,
+                        String reason, String flag) {
+        GiftCardRedeemEvent e = env.payload();
+        redemptions.insert(new RedemptionRow(env.eventId(), e.cardId(), env.storeId(), e.amountMinor(), e.mode(),
+                outcome, applied, shortfall, reason, flag, env.occurredAt()));
+    }
+}

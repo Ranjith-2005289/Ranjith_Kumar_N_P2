@@ -2,6 +2,7 @@ package com.aptos.ledger.domain;
 
 import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
+import java.time.LocalDate;
 import java.util.Objects;
 
 /**
@@ -17,9 +18,34 @@ import java.util.Objects;
         @JsonSubTypes.Type(value = PosEvent.GiftCardLoadEvent.class, name = "GIFT_CARD_LOAD"),
         @JsonSubTypes.Type(value = PosEvent.GiftCardRedeemEvent.class, name = "GIFT_CARD_REDEEM"),
         @JsonSubTypes.Type(value = PosEvent.LoyaltyEarnEvent.class, name = "LOYALTY_EARN"),
-        @JsonSubTypes.Type(value = PosEvent.LoyaltyBurnEvent.class, name = "LOYALTY_BURN")
+        @JsonSubTypes.Type(value = PosEvent.LoyaltyBurnEvent.class, name = "LOYALTY_BURN"),
+        @JsonSubTypes.Type(value = PosEvent.DayCloseEvent.class, name = "DAY_CLOSE")
 })
 public sealed interface PosEvent {
+
+    /** Discriminator, equal to the JSON {@code type} and the {@code event_log.event_type} column. */
+    default String eventType() {
+        return switch (this) {
+            case SaleEvent e -> "SALE";
+            case VoidEvent e -> "VOID";
+            case ReturnEvent e -> "RETURN";
+            case GiftCardLoadEvent e -> "GIFT_CARD_LOAD";
+            case GiftCardRedeemEvent e -> "GIFT_CARD_REDEEM";
+            case LoyaltyEarnEvent e -> "LOYALTY_EARN";
+            case LoyaltyBurnEvent e -> "LOYALTY_BURN";
+            case DayCloseEvent e -> "DAY_CLOSE";
+        };
+    }
+
+    /**
+     * Internal control event: closing a business day is itself logged so a rebuild replays it at the exact same
+     * position in the stream (store comes from the envelope).
+     */
+    record DayCloseEvent(LocalDate businessDay) implements PosEvent {
+        public DayCloseEvent {
+            Objects.requireNonNull(businessDay, "businessDay");
+        }
+    }
 
     record SaleEvent(String txnId, long amountMinor) implements PosEvent {
         public SaleEvent {

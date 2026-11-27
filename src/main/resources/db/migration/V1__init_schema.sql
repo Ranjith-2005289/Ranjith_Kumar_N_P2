@@ -17,7 +17,7 @@ CREATE TABLE event_log (
     global_pos   BIGSERIAL    UNIQUE NOT NULL,
     CONSTRAINT ck_event_log_type CHECK (event_type IN (
         'SALE', 'VOID', 'RETURN', 'GIFT_CARD_LOAD', 'GIFT_CARD_REDEEM',
-        'LOYALTY_EARN', 'LOYALTY_BURN'))
+        'LOYALTY_EARN', 'LOYALTY_BURN', 'DAY_CLOSE'))
 );
 
 CREATE INDEX ix_event_log_batch    ON event_log (batch_id);
@@ -108,7 +108,8 @@ CREATE INDEX ix_day_adjustments_origin  ON day_adjustments (store_id, origin_day
 CREATE INDEX ix_day_adjustments_applied ON day_adjustments (store_id, applied_day);
 
 -- ---------------------------------------------------------------------------
--- gift_cards: balance may go negative down to -offline_cap_minor (bounded offline overspend)
+-- gift_cards: several offline stores may each spend up to the per-terminal cap during one outage, so the balance
+-- may go negative (OVERDRAWN); the deficit is reported via gift_card_redemptions.shortfall_minor.
 -- ---------------------------------------------------------------------------
 CREATE TABLE gift_cards (
     card_id              VARCHAR(64) PRIMARY KEY,
@@ -119,8 +120,8 @@ CREATE TABLE gift_cards (
     version              BIGINT      NOT NULL DEFAULT 0,
     CONSTRAINT ck_gift_cards_status  CHECK (status IN ('ACTIVE', 'OVERDRAWN', 'BLOCKED')),
     CONSTRAINT ck_gift_cards_cap     CHECK (offline_cap_minor >= 0),
-    CONSTRAINT ck_gift_cards_spent   CHECK (offline_spent_minor >= 0 AND offline_spent_minor <= offline_cap_minor),
-    CONSTRAINT ck_gift_cards_floor   CHECK (balance_minor >= -offline_cap_minor)
+    CONSTRAINT ck_gift_cards_spent   CHECK (offline_spent_minor >= 0),
+    CONSTRAINT ck_gift_cards_overdrawn CHECK (balance_minor >= 0 OR status IN ('OVERDRAWN', 'BLOCKED'))
 );
 
 -- ---------------------------------------------------------------------------
@@ -132,13 +133,18 @@ CREATE TABLE gift_card_redemptions (
     store_id         VARCHAR(64) NOT NULL,
     amount_minor     BIGINT      NOT NULL,
     mode             VARCHAR(16) NOT NULL,
+    outcome          VARCHAR(16) NOT NULL,
     applied_minor    BIGINT      NOT NULL,
     shortfall_minor  BIGINT      NOT NULL,
+    reason           VARCHAR(64) NULL,   -- decline reason
+    flag             VARCHAR(32) NULL,   -- e.g. CAP_EXCEEDED_OFFLINE
     occurred_at      TIMESTAMPTZ NOT NULL,
     CONSTRAINT ck_gcr_mode      CHECK (mode IN ('ONLINE', 'OFFLINE')),
+    CONSTRAINT ck_gcr_outcome   CHECK (outcome IN ('APPLIED', 'DECLINED')),
     CONSTRAINT ck_gcr_amount    CHECK (amount_minor > 0),
-    CONSTRAINT ck_gcr_split     CHECK (applied_minor >= 0 AND shortfall_minor >= 0
-                                       AND applied_minor + shortfall_minor = amount_minor)
+    CONSTRAINT ck_gcr_split     CHECK (applied_minor >= 0 AND shortfall_minor >= 0 AND (
+        (outcome = 'APPLIED'  AND applied_minor + shortfall_minor = amount_minor) OR
+        (outcome = 'DECLINED' AND applied_minor = 0 AND shortfall_minor = 0)))
 );
 
 CREATE INDEX ix_gcr_card ON gift_card_redemptions (card_id, occurred_at);

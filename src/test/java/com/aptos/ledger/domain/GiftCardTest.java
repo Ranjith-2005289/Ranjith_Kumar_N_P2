@@ -31,59 +31,66 @@ class GiftCardTest {
         assertThat(card.status()).isEqualTo(GiftCardStatus.ACTIVE);
     }
 
+    /** Aptos worked example: $30 card, $25 offline cap, two offline stores each spend $25 => $20 overspend. */
     @Test
-    void offlineOverspendIsBoundedAndFlagsOverdrawn() {
-        GiftCard card = new GiftCard("C1", 1000);
-        card.redeemOnline(900);                                  // balance 100
-        RedemptionOutcome out = card.recordOfflineRedemption(2000); // within 2500 cap
-        assertThat(out).isEqualTo(new RedemptionOutcome(100, 1900));
-        assertThat(card.balanceMinor()).isEqualTo(-1900);
-        assertThat(card.balanceMinor()).isGreaterThanOrEqualTo(-card.offlineCapMinor());
+    void twoOfflineStoresEachWithinCapOverspendByTwentyDollars() {
+        GiftCard card = new GiftCard("C1", 3000);
+
+        RedemptionOutcome storeX = card.recordOfflineRedemption(2500);
+        RedemptionOutcome storeY = card.recordOfflineRedemption(2500);
+
+        assertThat(storeX).isEqualTo(new RedemptionOutcome(2500, 0, false));
+        assertThat(storeY).isEqualTo(new RedemptionOutcome(500, 2000, false)); // accepted, never rejected
+        assertThat(card.balanceMinor()).isEqualTo(-2000);
         assertThat(card.status()).isEqualTo(GiftCardStatus.OVERDRAWN);
     }
 
     @Test
-    void worstCaseBalanceIsExactlyMinusCap() {
+    void singleOfflineRedemptionAboveCapIsAcceptedButFlagged() {
         GiftCard card = new GiftCard("C1", 0);
-        RedemptionOutcome out = card.recordOfflineRedemption(2500);
-        assertThat(out).isEqualTo(new RedemptionOutcome(0, 2500));
-        assertThat(card.balanceMinor()).isEqualTo(-2500);
+        RedemptionOutcome out = card.recordOfflineRedemption(2501);
+        assertThat(out.capExceeded()).isTrue();
+        assertThat(out.shortfallMinor()).isEqualTo(2501);
+        assertThat(card.balanceMinor()).isEqualTo(-2501);
+        assertThat(card.status()).isEqualTo(GiftCardStatus.OVERDRAWN);
     }
 
     @Test
-    void cumulativeOfflineSpendCannotExceedCap() {
-        GiftCard card = new GiftCard("C1", 0);
-        card.recordOfflineRedemption(2000);
-        assertThatThrownBy(() -> card.recordOfflineRedemption(501))
-                .isInstanceOf(OfflineCapExceededException.class);
-        assertThat(card.balanceMinor()).isEqualTo(-2000);
-        card.recordOfflineRedemption(500); // exactly at cap is allowed
-        assertThat(card.balanceMinor()).isEqualTo(-2500);
+    void redemptionExactlyAtCapIsNotFlagged() {
+        assertThat(new GiftCard("C1", 0).recordOfflineRedemption(2500).capExceeded()).isFalse();
     }
 
     @Test
-    void overdrawnCardRejectsOnlineRedemptionAndRecoversAfterLoad() {
+    void customCapDefinesTheViolationThreshold() {
+        GiftCard card = new GiftCard("C1", 0, 1000, 0, GiftCardStatus.ACTIVE);
+        assertThat(card.recordOfflineRedemption(1000).capExceeded()).isFalse();
+        assertThat(card.recordOfflineRedemption(1001).capExceeded()).isTrue();
+    }
+
+    @Test
+    void overdrawnCardDeclinesOnlineUntilReloadedToNonNegative() {
         GiftCard card = new GiftCard("C1", 0);
         card.recordOfflineRedemption(1000);
         assertThatThrownBy(() -> card.redeemOnline(1)).isInstanceOf(InsufficientFundsException.class);
-        card.load(1500);
+
+        card.load(500); // still -500
+        assertThat(card.status()).isEqualTo(GiftCardStatus.OVERDRAWN);
+        assertThatThrownBy(() -> card.redeemOnline(1)).isInstanceOf(InsufficientFundsException.class);
+
+        card.load(1000); // +500
         assertThat(card.balanceMinor()).isEqualTo(500);
         assertThat(card.status()).isEqualTo(GiftCardStatus.ACTIVE);
+        assertThat(card.redeemOnline(500).appliedMinor()).isEqualTo(500);
     }
 
     @Test
-    void blockedCardRejectsRedemptions() {
+    void blockedCardDeclinesOnlineButStillAcceptsOfflineAndStaysBlocked() {
         GiftCard card = new GiftCard("C1", 1000);
         card.block();
-        assertThatThrownBy(() -> card.redeemOnline(1)).isInstanceOf(IllegalStateException.class);
-        assertThatThrownBy(() -> card.recordOfflineRedemption(1)).isInstanceOf(IllegalStateException.class);
-    }
-
-    @Test
-    void customCapIsEnforced() {
-        GiftCard card = new GiftCard("C1", 0, 1000, 0, GiftCardStatus.ACTIVE);
-        assertThatThrownBy(() -> card.recordOfflineRedemption(1001))
-                .isInstanceOf(OfflineCapExceededException.class);
+        assertThatThrownBy(() -> card.redeemOnline(1)).isInstanceOf(GiftCardBlockedException.class);
+        card.recordOfflineRedemption(2000);
+        assertThat(card.status()).isEqualTo(GiftCardStatus.BLOCKED);
+        assertThat(card.balanceMinor()).isEqualTo(-1000);
     }
 
     @Test
