@@ -56,7 +56,7 @@ curl -s http://localhost:8080/api/v1/stores/store-1/days/2026-03-10
 docker compose down -v            # stop and remove containers + data volume
 ```
 
-### 2. Run the tests (58)
+### 2. Run the tests (66)
 
 ```bash
 mvn clean test        # needs Docker running: integration tests start PostgreSQL 16 via Testcontainers (~1-2 min)
@@ -65,6 +65,7 @@ mvn clean test        # needs Docker running: integration tests start PostgreSQL
 | Suite | Tests |
 |---|---|
 | Domain unit tests (`Money`, `BusinessDayResolver`, `GiftCard`, `LoyaltyPNCounter`, state/events) | 27 |
+| Assessment page-6 worked examples, verbatim (`e-101` ×3, `v-7`/`s-40`, `r-9`/`s-55`, Monday close + `+450`, $30 card offline and online, `500-300-300`, totals-table SHA-256) | 8 |
 | Worked examples against real PostgreSQL + Flyway (duplicates ×3, void/orphan return before sale, post-close sale, offline + concurrent online double-spend, loyalty orders, rebuild hashes, append-only trigger) | 13 |
 | REST API (MockMvc on real PostgreSQL: status codes, validation, `X-Served-By`, end-to-end flows) | 12 |
 | Error-mapping (409 / 503 / 500) and loyalty-policy audit-log unit tests | 6 |
@@ -108,6 +109,8 @@ RESULT: PASS  (9/9 checks)  exit code 0
 ```
 
 Each run prefixes its ids with a run id, so reruns against a non-empty database stay independent.
+
+`--chaos` kills a replica while requests are in flight. Writes are retried by Nginx and the client (idempotent). A *read* already being streamed from the killed process can be cut off, because Nginx cannot fail over once response headers are sent (seen in 1 of 5 chaos runs), so in chaos mode the harness retries a transport-level read failure once, like any HTTP client, and reports how many it retried. HTTP 5xx are never retried, and without `--chaos` any transport error fails invariant 2.
 
 ## API reference
 
@@ -159,6 +162,6 @@ Business day = event time − 2 h (store time zone via `ledger.store-zone`, defa
 DESIGN.md · README.md · docker-compose.yml · Dockerfile · nginx.conf · pom.xml
 src/main/java/com/aptos/ledger/{domain, application/{port,handler,service}, infrastructure/persistence, api, config}
 src/main/resources/{application.yml, db/migration/V1__init_schema.sql}
-src/test/java/com/aptos/ledger/{domain, integration, api}      # 58 tests
+src/test/java/com/aptos/ledger/{domain, integration, api}      # 66 tests
 harness/                                                      # standalone 100k-event chaos + invariant harness
 ```

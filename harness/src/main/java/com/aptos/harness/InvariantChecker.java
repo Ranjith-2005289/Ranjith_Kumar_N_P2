@@ -157,10 +157,10 @@ final class InvariantChecker {
                 && run.nonMonotonicObservations.sum() == 0 && run.readsCompleted.sum() > 0;
         add("2", "Read isolation under " + cfg.readRps() + " RPS load", pass,
                 String.format("%d reads in %.0fs (%.1f/s: %d OK, %d 404 before first write), %d probe-total samples; HTTP 5xx=%d, "
-                                + "I/O errors=%d, partial-batch observations=%d, non-monotonic=%d%s",
+                                + "I/O errors=%d (%d reads retried after the replica kill), partial-batch observations=%d, non-monotonic=%d%s",
                         run.readsCompleted.sum(), run.readSeconds, run.readsCompleted.sum() / Math.max(1, run.readSeconds),
                         run.readsOk.sum(), run.reads404.sum(), run.probeReads.sum(), run.reads5xx.sum(), run.readsIoError.sum(),
-                        run.partialBatchObservations.sum(), run.nonMonotonicObservations.sum(),
+                        run.readsRetriedAfterKill.sum(), run.partialBatchObservations.sum(), run.nonMonotonicObservations.sum(),
                         run.readViolations.isEmpty() ? "" : "; e.g. " + run.readViolations.peek()));
     }
 

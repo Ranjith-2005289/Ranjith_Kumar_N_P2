@@ -41,6 +41,7 @@ final class ChaosLoadRunner {
         final LongAdder reads404 = new LongAdder();
         final LongAdder reads5xx = new LongAdder();
         final LongAdder readsIoError = new LongAdder();
+        final LongAdder readsRetriedAfterKill = new LongAdder();
         final LongAdder readsOtherStatus = new LongAdder();
         final LongAdder probeReads = new LongAdder();
         final LongAdder partialBatchObservations = new LongAdder();
@@ -236,6 +237,13 @@ final class ChaosLoadRunner {
             dayKey = s + "|" + d;
         }
         HttpApi.Resp resp = api.get(path, Duration.ofSeconds(20));
+        if (resp.status() == -1 && cfg.chaos()) {
+            // A replica was killed while this response was being streamed: Nginx cannot fail over once headers are
+            // sent. Like any client, retry the idempotent GET once. HTTP 5xx are never retried, and without --chaos
+            // a transport error is a failure.
+            res.readsRetriedAfterKill.increment();
+            resp = api.get(path, Duration.ofSeconds(20));
+        }
         res.readsCompleted.increment();
         if (resp.status() == -1) {
             res.readsIoError.increment();
