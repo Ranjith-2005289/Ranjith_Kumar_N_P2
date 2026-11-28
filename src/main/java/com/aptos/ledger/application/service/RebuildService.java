@@ -40,12 +40,6 @@ public class RebuildService {
         this.ledgerLock = ledgerLock;
     }
 
-    /** SHA-256 over store_days, day_adjustments, transactions, parked_returns, gift_cards, loyalty_accounts. */
-    @Transactional(isolation = Isolation.SERIALIZABLE, readOnly = true)
-    public String currentStateHash() {
-        return computeHash();
-    }
-
     @Transactional(isolation = Isolation.SERIALIZABLE)
     public Snapshot createSnapshot() {
         ledgerLock.lockExclusive();

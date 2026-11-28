@@ -35,6 +35,7 @@ final class InvariantChecker {
 
     List<Check> runAll() {
         checkStoreDays();                 // invariant 1 (+ day-close inputs for 3)
+        checkWorkedExamples();            // the assessment's worked examples, asserted verbatim
         checkReadIsolation();             // invariant 2
         checkGiftCards();                 // invariant 4
         checkLoyalty();                   // extra: PN-counter convergence
@@ -155,10 +156,10 @@ final class InvariantChecker {
         boolean pass = errors == 0 && run.partialBatchObservations.sum() == 0
                 && run.nonMonotonicObservations.sum() == 0 && run.readsCompleted.sum() > 0;
         add("2", "Read isolation under " + cfg.readRps() + " RPS load", pass,
-                String.format("%d reads in %.0fs (%.1f/s), %d probe-total samples; HTTP 5xx=%d, I/O errors=%d, "
-                                + "partial-batch observations=%d, non-monotonic=%d%s",
+                String.format("%d reads in %.0fs (%.1f/s: %d OK, %d 404 before first write), %d probe-total samples; HTTP 5xx=%d, "
+                                + "I/O errors=%d, partial-batch observations=%d, non-monotonic=%d%s",
                         run.readsCompleted.sum(), run.readSeconds, run.readsCompleted.sum() / Math.max(1, run.readSeconds),
-                        run.probeReads.sum(), run.reads5xx.sum(), run.readsIoError.sum(),
+                        run.readsOk.sum(), run.reads404.sum(), run.probeReads.sum(), run.reads5xx.sum(), run.readsIoError.sum(),
                         run.partialBatchObservations.sum(), run.nonMonotonicObservations.sum(),
                         run.readViolations.isEmpty() ? "" : "; e.g. " + run.readViolations.peek()));
     }
@@ -215,6 +216,7 @@ final class InvariantChecker {
                     && overspend <= (long) g.offlineTerminals.size() * TerminalSimulator.OFFLINE_CAP_MINOR
                     && shortfall == overspend                                            // shortfalls add up to the deficit
                     && (balance < 0 ? "OVERDRAWN" : "ACTIVE").equals(status)            // 100% flagged
+                    && r.body().path("overspendMinor").asLong() == overspend                // reported explicitly
                     && r.body().path("offlineCapMinor").asLong() == TerminalSimulator.OFFLINE_CAP_MINOR;
             if (balance < 0) {
                 overdrawn++;
@@ -245,6 +247,90 @@ final class InvariantChecker {
                         + " overdrawn, max overspend " + maxOverspend + " (limit = offline terminals x "
                         + TerminalSimulator.OFFLINE_CAP_MINOR + "); overdrawn flagged " + reported.size() + "/"
                         + expectedOverdrawn.size() + "; violations=" + violations + (bad.isEmpty() ? "" : " " + bad));
+    }
+
+    // ------------------------------------------------------------------ the assessment's worked examples
+
+    /** Page 6 of the assessment, asserted with its exact numbers and, where it matters, the arrival order. */
+    private void checkWorkedExamples() {
+        Map<String, String> c = workload.canonical();
+        String ex = c.get("exStore");
+        List<String> lines = new ArrayList<>();
+        boolean[] all = {true};
+        java.util.function.BiConsumer<String, Boolean> rec = (label, ok) -> {
+            lines.add(label + (ok ? " ok" : " FAIL"));
+            all[0] &= ok;
+        };
+
+        // 1. Duplicate: e-101 ($12.50) sent three times -> counted once
+        long sends = workload.schedule().stream().flatMap(b -> b.events().stream())
+                .filter(e -> e.eventId.toString().equals(c.get("eventDuplicate"))).count();
+        HttpApi.Resp s101 = api.get("/api/v1/transactions/" + c.get("txnDuplicate"), t);
+        rec.accept("duplicate x" + sends + " counted once (+1250)", sends == 3 && s101.ok()
+                && s101.body().path("history").size() == 1 && s101.body().path("transaction").path("amountMinor").asLong() == 1250
+                && "COMPLETED".equals(s101.body().path("transaction").path("status").asText()));
+
+        // 2. Out of order: void v-7 uploaded before sale s-40 -> s-40 voided, contributes 0
+        HttpApi.Resp s40 = api.get("/api/v1/transactions/" + c.get("txnVoidedBeforeSale"), t);
+        rec.accept("void-before-sale net 0", s40.ok() && "VOIDED".equals(s40.body().path("transaction").path("status").asText())
+                && eventTypes(s40).equals(List.of("VOID", "SALE")));
+
+        // 3. Orphan return r-9 (500) arrives before sale s-55 (2000): parked, then both applied
+        HttpApi.Resp s55 = api.get("/api/v1/transactions/" + c.get("txnOrphanReturn"), t);
+        rec.accept("orphan return parked then resolved (net 1500)", s55.ok()
+                && "RETURNED".equals(s55.body().path("transaction").path("status").asText())
+                && eventTypes(s55).equals(List.of("RETURN", "SALE")));
+
+        // 4. Day close: Monday closed at 02:00 Tuesday; Monday 21:00 sale of $4.50 arrives Tuesday 09:00
+        HttpApi.Resp mon = api.get("/api/v1/stores/" + ex + "/days/2026-03-09", t);
+        HttpApi.Resp tue = api.get("/api/v1/stores/" + ex + "/days/2026-03-10", t);
+        ChaosLoadRunner.CloseRecord closed = run.closes.get(ex + "|2026-03-09");
+        long monTotal = 1250 + 0 + (2000 - 500);
+        rec.accept("Monday closed total " + monTotal + " unchanged with same close_hash", mon.ok() && closed != null
+                && "CLOSED".equals(mon.body().path("status").asText()) && mon.body().path("totalMinor").asLong() == monTotal
+                && closed.totalMinor() == monTotal && mon.body().path("closeHash").asText().equals(closed.closeHash()));
+        boolean adjMon = false, adjTue = false;
+        if (mon.ok()) for (JsonNode a : mon.body().path("adjustmentsOriginatingFromThisDay"))
+            adjMon |= a.path("deltaMinor").asLong() == 450 && "2026-03-10".equals(a.path("appliedDay").asText());
+        if (tue.ok()) for (JsonNode a : tue.body().path("adjustmentsAppliedToThisDay"))
+            adjTue |= a.path("deltaMinor").asLong() == 450 && "2026-03-09".equals(a.path("originDay").asText());
+        rec.accept("+450 adjustment booked Tuesday, linked to Monday", adjMon && adjTue && tue.ok()
+                && tue.body().path("totalMinor").asLong() == 450);
+
+        // 5. Gift card offline: $30 card, $25 spent at each of two offline stores -> -$20, OVERDRAWN, reported
+        HttpApi.Resp off = api.get("/api/v1/gift-cards/" + c.get("cardOffline"), t);
+        HttpApi.Resp exc = api.get("/api/v1/exceptions", t);
+        boolean listed = false;
+        if (exc.ok()) for (JsonNode o : exc.body().path("overdrawnGiftCards"))
+            listed |= o.path("cardId").asText().equals(c.get("cardOffline")) && o.path("totalShortfallMinor").asLong() == 2000;
+        rec.accept("offline $25+$25 on $30 -> -2000 OVERDRAWN, overspend 2000 reported", off.ok()
+                && off.body().path("balanceMinor").asLong() == -2000 && off.body().path("overspendMinor").asLong() == 2000
+                && "OVERDRAWN".equals(off.body().path("status").asText()) && listed
+                && off.body().path("redemptions").size() == 2);
+
+        // 6. Gift card online: $30 card, two simultaneous $20 -> exactly one succeeds, balance $10, other declined
+        HttpApi.Resp on = api.get("/api/v1/gift-cards/" + c.get("cardOnline"), t);
+        long applied = 0, declined = 0;
+        if (on.ok()) for (JsonNode r : on.body().path("redemptions")) {
+            if ("APPLIED".equals(r.path("outcome").asText())) applied++;
+            else if ("INSUFFICIENT_FUNDS".equals(r.path("reason").asText())) declined++;
+        }
+        rec.accept("online 2 x $20 on $30 -> 1 applied, 1 declined, balance 1000", on.ok() && applied == 1 && declined == 1
+                && on.body().path("balanceMinor").asLong() == 1000 && "ACTIVE".equals(on.body().path("status").asText()));
+
+        // 7. Loyalty merge: 500 earned, two offline burns of 300 -> -100 whatever the upload order; policy applied
+        HttpApi.Resp loy = api.get("/api/v1/loyalty/" + c.get("customer"), t);
+        rec.accept("loyalty 500-300-300 = -100 FROZEN_NEGATIVE", loy.ok() && loy.body().path("netBalance").asLong() == -100
+                && "FROZEN_NEGATIVE".equals(loy.body().path("policyStatus").asText()));
+
+        add("W", "Assessment worked examples (p.6), exact values", all[0], String.join("; ", lines)
+                + " [rebuild example: invariant 5]");
+    }
+
+    private static List<String> eventTypes(HttpApi.Resp txn) {
+        List<String> types = new ArrayList<>();
+        for (JsonNode h : txn.body().path("history")) types.add(h.path("type").asText());
+        return types;
     }
 
     // ------------------------------------------------------------------ extras

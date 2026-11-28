@@ -14,8 +14,6 @@ public interface EventStoreRepository {
 
     long maxGlobalPos();
 
-    long count();
-
     /** Events that created or referenced this transaction id (SALE txnId / VOID,RETURN refTxnId), in log order. */
     List<EventEnvelope<? extends PosEvent>> findForTransaction(String txnId);
 }

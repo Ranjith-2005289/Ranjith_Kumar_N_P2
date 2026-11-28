@@ -5,12 +5,10 @@ import java.util.Optional;
 
 public interface LoyaltyRepository {
 
-    record LoyaltyRow(String customerId, long pTotal, long nTotal, LoyaltyPolicyStatus policyStatus) {
-        public long netBalance() { return pTotal - nTotal; }
-    }
+    record LoyaltyRow(String customerId, long pTotal, long nTotal, LoyaltyPolicyStatus policyStatus) {}
 
-    /** Atomic commutative upsert; also recomputes policy_status in the same statement. */
-    void applyDelta(String customerId, long pDelta, long nDelta);
+    /** Atomic commutative upsert; also recomputes policy_status in the same statement. Returns the row after the update. */
+    LoyaltyRow applyDelta(String customerId, long pDelta, long nDelta);
 
     Optional<LoyaltyRow> find(String customerId);
 }

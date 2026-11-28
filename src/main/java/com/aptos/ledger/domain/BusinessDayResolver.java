@@ -4,7 +4,6 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZoneId;
-import java.time.ZoneOffset;
 
 /**
  * Maps an instant to its business day. The day rolls over at 02:00 store-local wall-clock time:
@@ -20,19 +19,10 @@ public final class BusinessDayResolver {
         this.zone = java.util.Objects.requireNonNull(zone, "zone");
     }
 
-    public static BusinessDayResolver utc() {
-        return new BusinessDayResolver(ZoneOffset.UTC);
-    }
-
     public LocalDate resolve(Instant occurredAt) {
         return occurredAt.atZone(zone).toLocalDateTime()
                 .minusHours(CLOSE_TIME.getHour())
                 .minusMinutes(CLOSE_TIME.getMinute())
                 .toLocalDate();
-    }
-
-    /** First instant that no longer belongs to {@code businessDay}. */
-    public Instant closeInstant(LocalDate businessDay) {
-        return businessDay.plusDays(1).atTime(CLOSE_TIME).atZone(zone).toInstant();
     }
 }

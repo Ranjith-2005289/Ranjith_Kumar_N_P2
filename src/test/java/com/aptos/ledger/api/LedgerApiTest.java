@@ -219,6 +219,7 @@ class LedgerApiTest extends AbstractPostgresTest {
 
         mvc.perform(get("/api/v1/gift-cards/GC-1")).andExpect(status().isOk())
                 .andExpect(jsonPath("$.balanceMinor", is(-2000)))
+                .andExpect(jsonPath("$.overspendMinor", is(2000)))
                 .andExpect(jsonPath("$.status", is("OVERDRAWN")))
                 .andExpect(jsonPath("$.offlineCapMinor", is(2500)))
                 .andExpect(jsonPath("$.totalShortfallMinor", is(2000)))

@@ -17,8 +17,6 @@ public interface ParkedReturnRepository {
 
     void markResolved(UUID eventId);
 
-    long countUnresolved();
-
     boolean existsByEventId(UUID eventId);
 
     /** All unresolved parked rows (operator exception report). */

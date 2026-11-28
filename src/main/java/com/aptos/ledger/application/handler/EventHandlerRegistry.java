@@ -29,8 +29,4 @@ public class EventHandlerRegistry {
         }
         handler.handle((EventEnvelope<PosEvent>) envelope);
     }
-
-    public int size() {
-        return handlers.size();
-    }
 }

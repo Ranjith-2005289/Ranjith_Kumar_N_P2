@@ -37,8 +37,8 @@ public class DayCloseHandler implements EventHandler<DayCloseEvent> {
         LocalDate day = env.payload().businessDay();
         storeDays.ensureOpen(store, day);
         StoreDayRow row = storeDays.findForUpdate(store, day).orElseThrow();
-        if (row.status() == StoreDayStatus.CLOSED) {
-            return;
+        if (!row.status().canTransitionTo(StoreDayStatus.CLOSED)) {
+            return;                       // already CLOSED: closing twice is a no-op
         }
         StringBuilder canonical = new StringBuilder()
                 .append("DAY|").append(store).append('|').append(day).append('|').append(row.totalMinor()).append('\n');

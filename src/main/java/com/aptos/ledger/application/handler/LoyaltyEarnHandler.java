@@ -9,9 +9,11 @@ import org.springframework.stereotype.Component;
 public class LoyaltyEarnHandler implements EventHandler<LoyaltyEarnEvent> {
 
     private final LoyaltyRepository loyalty;
+    private final LoyaltyPolicyAudit audit;
 
-    public LoyaltyEarnHandler(LoyaltyRepository loyalty) {
+    public LoyaltyEarnHandler(LoyaltyRepository loyalty, LoyaltyPolicyAudit audit) {
         this.loyalty = loyalty;
+        this.audit = audit;
     }
 
     @Override
@@ -21,6 +23,7 @@ public class LoyaltyEarnHandler implements EventHandler<LoyaltyEarnEvent> {
 
     @Override
     public void handle(EventEnvelope<LoyaltyEarnEvent> env) {
-        loyalty.applyDelta(env.payload().customerId(), env.payload().points(), 0);
+        long points = env.payload().points();
+        audit.record(loyalty.applyDelta(env.payload().customerId(), points, 0), points, 0);
     }
 }

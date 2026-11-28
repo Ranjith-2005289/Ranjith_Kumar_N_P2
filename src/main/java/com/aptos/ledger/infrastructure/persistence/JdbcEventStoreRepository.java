@@ -69,12 +69,6 @@ public class JdbcEventStoreRepository implements EventStoreRepository {
     }
 
     @Override
-    public long count() {
-        Long n = jdbc.queryForObject("SELECT COUNT(*) FROM event_log", Long.class);
-        return n == null ? 0 : n;
-    }
-
-    @Override
     public List<EventEnvelope<? extends PosEvent>> findForTransaction(String txnId) {
         return jdbc.query(BASE_SELECT + " WHERE payload->>'txnId' = ? OR payload->>'refTxnId' = ? ORDER BY global_pos",
                 this::mapRow, txnId, txnId);

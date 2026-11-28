@@ -15,14 +15,15 @@ class StateAndEventTest {
         assertThat(TransactionStatus.COMPLETED.canTransitionTo(TransactionStatus.RETURNED)).isTrue();
         assertThatThrownBy(() -> TransactionStatus.VOIDED.transitionTo(TransactionStatus.RETURNED))
                 .isInstanceOf(IllegalStateTransitionException.class);
-        assertThat(TransactionStatus.RETURNED.isTerminal()).isTrue();
+        assertThat(TransactionStatus.RETURNED.allowedNext()).isEmpty();
     }
 
     @Test
     void storeDayCanOnlyCloseOnce() {
-        assertThat(StoreDayStatus.OPEN.transitionTo(StoreDayStatus.CLOSED)).isEqualTo(StoreDayStatus.CLOSED);
-        assertThatThrownBy(() -> StoreDayStatus.CLOSED.transitionTo(StoreDayStatus.OPEN))
-                .isInstanceOf(IllegalStateTransitionException.class);
+        assertThat(StoreDayStatus.OPEN.canTransitionTo(StoreDayStatus.CLOSED)).isTrue();
+        assertThat(StoreDayStatus.CLOSED.canTransitionTo(StoreDayStatus.OPEN)).isFalse();
+        assertThat(StoreDayStatus.CLOSED.canTransitionTo(StoreDayStatus.CLOSED)).isFalse();
+        assertThat(StoreDayStatus.OPEN.acceptsDirectPostings()).isTrue();
         assertThat(StoreDayStatus.CLOSED.acceptsDirectPostings()).isFalse();
     }
 

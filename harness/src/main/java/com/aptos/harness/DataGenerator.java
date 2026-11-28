@@ -75,6 +75,9 @@ final class DataGenerator {
         String probeStore = cfg.runId() + "-PROBE";
         String probeTerminal = probeStore + "-T1";
         sim.addTerminal(probeTerminal, probeStore);
+        String exStore = cfg.runId() + "-EX";               // the assessment's worked examples, verbatim
+        sim.addTerminal(exStore + "-T1", exStore);
+        sim.addTerminal(exStore + "-T2", exStore);
 
         // ---- store outages (large delayed offline batches)
         List<Outage> outages = new ArrayList<>();
@@ -89,6 +92,27 @@ final class DataGenerator {
         for (int c = 0; c < cards; c++) {
             String card = cfg.runId() + "-GC" + c;
             long load = new long[] {3000, 3500, 4000, 5000}[rng.nextInt(4)];
+            if (c <= 1) {                                    // the PDF's two $30 cards, exactly
+                giftEvents.add(giftLoad(stores.get(c), card, 3000, Instant.parse("2026-03-10T06:00:00Z").plusSeconds(c)));
+                for (int k = 0; k < 2; k++) {
+                    SimEvent e;
+                    if (c == 0) {                            // offline: customer spends $25 at store X and $25 at store Y
+                        String store = stores.get(k);
+                        e = SimEvent.giftRedeem(eventId(), store, store + "-T1",
+                                Instant.parse("2026-03-10T09:00:00Z").plusSeconds(30L * k), card, 2500, "OFFLINE");
+                        if (!sim.record(e)) {
+                            throw new IllegalStateException("canonical offline redemption refused by the local cap");
+                        }
+                    } else {                                 // online: two $20 redemptions at the same time
+                        String store = stores.get(2 + k);
+                        e = SimEvent.giftRedeem(eventId(), store, store + "-T1",
+                                Instant.parse("2026-03-10T12:00:00Z"), card, 2000, "ONLINE");
+                        sim.record(e);
+                    }
+                    giftEvents.add(e);
+                }
+                continue;
+            }
             String hq = stores.get(rng.nextInt(STORES));
             giftEvents.add(giftLoad(hq, card, load, Instant.parse("2026-03-10T06:00:00Z").plusSeconds(c)));
 
@@ -123,6 +147,15 @@ final class DataGenerator {
         List<SimEvent> loyaltyEvents = new ArrayList<>();
         for (int c = 0; c < customers; c++) {
             String customer = cfg.runId() + "-CUST" + c;
+            if (c == 0) {                                    // PDF: balance 500, store X burns 300, store Y burns 300
+                long[] pts = {500, 300, 300};
+                for (int i = 0; i < 3; i++) {
+                    String store = stores.get(i);
+                    loyaltyEvents.add(SimEvent.loyalty(eventId(), store, store + "-T1",
+                            uniform(WINDOW_START, WINDOW_END), customer, pts[i], i == 0));
+                }
+                continue;
+            }
             List<String> homeStores = new ArrayList<>(stores);
             Collections.shuffle(homeStores, rng);
             homeStores = homeStores.subList(0, 2 + rng.nextInt(2));
@@ -157,8 +190,24 @@ final class DataGenerator {
             probeGroupList.add(grp);
         }
 
+        // ---- the assessment's worked examples, verbatim, in their own store (exact expectations are asserted)
+        List<SimEvent> exEvents = new ArrayList<>();
+        String run = cfg.runId();
+        SimEvent e101 = ex(exEvents, SimEvent.sale(eventId(), exStore, exStore + "-T1", Instant.parse("2026-03-09T12:00:00Z"),
+                run + "-EX-s101", 1250, SimEvent.Stream.BASE), "2026-03-09T12:01:00Z");             // $12.50, sent 3 times
+        ex(exEvents, SimEvent.voidOf(eventId(), exStore, exStore + "-T1", Instant.parse("2026-03-09T12:25:00Z"),
+                run + "-EX-s40"), "2026-03-09T12:26:00Z");                                          // v-7 uploaded BEFORE s-40
+        ex(exEvents, SimEvent.sale(eventId(), exStore, exStore + "-T2", Instant.parse("2026-03-09T12:20:00Z"),
+                run + "-EX-s40", 3000, SimEvent.Stream.BASE), "2026-03-09T14:00:00Z");
+        ex(exEvents, SimEvent.returnOf(eventId(), exStore, exStore + "-T1", Instant.parse("2026-03-09T10:00:00Z"),
+                run + "-EX-s55", 500), "2026-03-09T10:00:05Z");                                     // r-9 arrives at 10:00 ...
+        ex(exEvents, SimEvent.sale(eventId(), exStore, exStore + "-T2", Instant.parse("2026-03-09T09:30:00Z"),
+                run + "-EX-s55", 2000, SimEvent.Stream.BASE), "2026-03-09T11:30:00Z");              // ... s-55 at 11:30
+        ex(exEvents, SimEvent.sale(eventId(), exStore, exStore + "-T2", Instant.parse("2026-03-09T21:00:00Z"),
+                run + "-EX-late", 450, SimEvent.Stream.BASE), "2026-03-10T09:00:00Z");              // Monday 21:00 sale, Tuesday 09:00
+
         // ---- sales, voids, returns
-        int fixedEvents = giftEvents.size() + loyaltyEvents.size() + probeGroups * PROBE_GROUP_EVENTS;
+        int fixedEvents = giftEvents.size() + loyaltyEvents.size() + probeGroups * PROBE_GROUP_EVENTS + exEvents.size();
         int relations = voidN + orphanN + normalReturnN;
         int salesN = uniqueTarget - fixedEvents - relations;
         if (salesN < relations) {
@@ -227,14 +276,15 @@ final class DataGenerator {
             throw new IllegalStateException("unique=" + unique.size() + " expected " + uniqueTarget);
         }
 
-        List<Batch> schedule = sim.buildBatches(rng, probeGroupList, cfg.dupRate(), dupTarget, STRESS_TIME, this::batchId);
+        List<Batch> schedule = sim.buildBatches(rng, probeGroupList, List.of(e101), dupTarget, STRESS_TIME, this::batchId);
 
         Map<String, Long> stats = new LinkedHashMap<>();
         stats.put("uniqueEvents", (long) unique.size());
         stats.put("duplicateEventsSent", (long) dupTarget);
+        stats.put("eventsSentThreeTimes", (long) TerminalSimulator.tripleCount(dupTarget) + 1);
         stats.put("totalEventsSent", (long) schedule.stream().mapToInt(b -> b.events().size()).sum());
         stats.put("batches", (long) schedule.size());
-        stats.put("stores", (long) STORES);
+        stats.put("stores", (long) STORES + 1);          // 8 + the worked-example store
         stats.put("terminals", (long) (STORES * TERMINALS_PER_STORE));
         stats.put("sales", (long) sales.size());
         stats.put("orphanReturns", (long) orphanN);
@@ -249,11 +299,30 @@ final class DataGenerator {
         stats.put("loyaltyCustomers", (long) customers);
         stats.put("loyaltyEvents", (long) loyaltyEvents.size());
         stats.put("probeGroups", (long) probeGroups);
-        return new Workload(unique, schedule, stores, probeStore, PROBE_GROUP_EVENTS,
-                PROBE_GROUP_EVENTS * PROBE_SALE_MINOR, stats);
+        List<String> allStores = new ArrayList<>(stores);
+        allStores.add(exStore);
+        Map<String, String> canonical = new LinkedHashMap<>();
+        canonical.put("exStore", exStore);
+        canonical.put("txnDuplicate", run + "-EX-s101");
+        canonical.put("eventDuplicate", e101.eventId.toString());
+        canonical.put("txnVoidedBeforeSale", run + "-EX-s40");
+        canonical.put("txnOrphanReturn", run + "-EX-s55");
+        canonical.put("txnLateSale", run + "-EX-late");
+        canonical.put("cardOffline", run + "-GC0");
+        canonical.put("cardOnline", run + "-GC1");
+        canonical.put("customer", run + "-CUST0");
+        return new Workload(unique, schedule, allStores, probeStore, PROBE_GROUP_EVENTS,
+                PROBE_GROUP_EVENTS * PROBE_SALE_MINOR, stats, canonical);
     }
 
     // ------------------------------------------------------------------------------------ helpers
+
+    private SimEvent ex(List<SimEvent> into, SimEvent e, String arrivalIso) {
+        e.arrival = Instant.parse(arrivalIso);
+        sim.record(e);
+        into.add(e);
+        return e;
+    }
 
     private SimEvent giftLoad(String store, String card, long amt, Instant at) {
         String term = store + "-T" + (1 + rng.nextInt(TERMINALS_PER_STORE));

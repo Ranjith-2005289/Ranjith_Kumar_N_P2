@@ -15,18 +15,11 @@ import java.util.Objects;
  */
 public class GiftCard {
 
-    public static final long DEFAULT_OFFLINE_CAP_MINOR = 2500;
-
     private final String cardId;
     private final long offlineCapMinor;
-    private long balanceMinor;
+    private Money balance;
     private long offlineSpentMinor;
     private GiftCardStatus status;
-
-    public GiftCard(String cardId, long balanceMinor) {
-        this(cardId, balanceMinor, DEFAULT_OFFLINE_CAP_MINOR, 0,
-                balanceMinor < 0 ? GiftCardStatus.OVERDRAWN : GiftCardStatus.ACTIVE);
-    }
 
     public GiftCard(String cardId, long balanceMinor, long offlineCapMinor, long offlineSpentMinor, GiftCardStatus status) {
         if (cardId == null || cardId.isBlank()) {
@@ -36,7 +29,7 @@ public class GiftCard {
             throw new IllegalArgumentException("invalid offline cap/spent: " + offlineSpentMinor + "/" + offlineCapMinor);
         }
         this.cardId = cardId;
-        this.balanceMinor = balanceMinor;
+        this.balance = Money.ofMinor(balanceMinor);
         this.offlineCapMinor = offlineCapMinor;
         this.offlineSpentMinor = offlineSpentMinor;
         this.status = Objects.requireNonNull(status, "status");
@@ -44,8 +37,8 @@ public class GiftCard {
 
     public void load(long amountMinor) {
         requirePositive(amountMinor);
-        balanceMinor = Math.addExact(balanceMinor, amountMinor);
-        if (status == GiftCardStatus.OVERDRAWN && balanceMinor >= 0) {
+        balance = balance.add(Money.ofMinor(amountMinor));
+        if (status == GiftCardStatus.OVERDRAWN && !balance.isNegative()) {
             status = GiftCardStatus.ACTIVE;
         }
     }
@@ -53,13 +46,14 @@ public class GiftCard {
     /** Linearizable online redemption; zero overspend. Declined while OVERDRAWN (balance is negative). */
     public RedemptionOutcome redeemOnline(long amountMinor) {
         requirePositive(amountMinor);
+        Money amount = Money.ofMinor(amountMinor);
         if (status == GiftCardStatus.BLOCKED) {
             throw new GiftCardBlockedException(cardId);
         }
-        if (status == GiftCardStatus.OVERDRAWN || balanceMinor < amountMinor) {
-            throw new InsufficientFundsException(cardId, balanceMinor, amountMinor);
+        if (status == GiftCardStatus.OVERDRAWN || balance.compareTo(amount) < 0) {
+            throw new InsufficientFundsException(cardId, balance.minorUnits(), amountMinor);
         }
-        balanceMinor -= amountMinor;
+        balance = balance.subtract(amount);
         return new RedemptionOutcome(amountMinor, 0);
     }
 
@@ -70,23 +64,19 @@ public class GiftCard {
     public RedemptionOutcome recordOfflineRedemption(long amountMinor) {
         requirePositive(amountMinor);
         boolean capExceeded = amountMinor > offlineCapMinor;
-        long backed = Math.min(amountMinor, Math.max(balanceMinor, 0));
+        long backed = Math.min(amountMinor, Math.max(balance.minorUnits(), 0));
         long shortfall = amountMinor - backed;
-        balanceMinor = Math.subtractExact(balanceMinor, amountMinor);
+        balance = balance.subtract(Money.ofMinor(amountMinor));
         offlineSpentMinor = Math.addExact(offlineSpentMinor, amountMinor);
-        if (balanceMinor < 0 && status == GiftCardStatus.ACTIVE) {
+        if (balance.isNegative() && status == GiftCardStatus.ACTIVE) {
             status = GiftCardStatus.OVERDRAWN;
         }
         return new RedemptionOutcome(backed, shortfall, capExceeded);
     }
 
-    /** Starts a new offline sync window. */
-    public void resetOfflineWindow() {
-        offlineSpentMinor = 0;
-    }
-
-    public void block() {
-        status = GiftCardStatus.BLOCKED;
+    /** How far the card is overdrawn (0 if it is not): the amount to report after offline stores reconnect. */
+    public long overspendMinor() {
+        return balance.isNegative() ? balance.negate().minorUnits() : 0;
     }
 
     private static void requirePositive(long amountMinor) {
@@ -96,7 +86,7 @@ public class GiftCard {
     }
 
     public String cardId() { return cardId; }
-    public long balanceMinor() { return balanceMinor; }
+    public long balanceMinor() { return balance.minorUnits(); }
     public long offlineCapMinor() { return offlineCapMinor; }
     public long offlineSpentMinor() { return offlineSpentMinor; }
     public GiftCardStatus status() { return status; }

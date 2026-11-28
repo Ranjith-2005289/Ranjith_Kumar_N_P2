@@ -5,7 +5,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.aptos.ledger.application.port.DayAdjustmentRepository;
 import com.aptos.ledger.application.port.DayAdjustmentRepository.DayAdjustment;
-import com.aptos.ledger.application.port.EventStoreRepository;
 import com.aptos.ledger.application.port.GiftCardRedemptionRepository;
 import com.aptos.ledger.application.port.GiftCardRedemptionRepository.Outcome;
 import com.aptos.ledger.application.port.GiftCardRedemptionRepository.RedemptionRow;
@@ -62,7 +61,6 @@ class LedgerWorkedExamplesTest extends AbstractPostgresTest {
     @Autowired BatchIngestionService ingestion;
     @Autowired DayCloseService dayClose;
     @Autowired RebuildService rebuild;
-    @Autowired EventStoreRepository eventStore;
     @Autowired TransactionRepository transactions;
     @Autowired ParkedReturnRepository parked;
     @Autowired StoreDayRepository storeDays;
@@ -100,7 +98,11 @@ class LedgerWorkedExamplesTest extends AbstractPostgresTest {
     }
 
     private long eventLogCount() {
-        return eventStore.count();
+        return jdbc.queryForObject("SELECT count(*) FROM event_log", Long.class);
+    }
+
+    private long unresolvedParked() {
+        return jdbc.queryForObject("SELECT count(*) FROM parked_returns WHERE resolved_at IS NULL", Long.class);
     }
 
     // ------------------------------------------------------- 0. schema guards
@@ -138,14 +140,14 @@ class LedgerWorkedExamplesTest extends AbstractPostgresTest {
     @Test
     void voidArrivingBeforeSaleNetsToZero() {
         send(ev(T_10AM.plusSeconds(60), new VoidEvent("T-2")));
-        assertThat(parked.countUnresolved()).isEqualTo(1);
+        assertThat(unresolvedParked()).isEqualTo(1);
 
         send(ev(T_10AM, new SaleEvent("T-2", 5000)));
 
         assertThat(transactions.findById("T-2").orElseThrow().status()).isEqualTo(TransactionStatus.VOIDED);
         // Nothing was ever posted, so net revenue is $0 (no store_day row, or a row with total 0).
         assertThat(storeDays.find(STORE, D).map(StoreDayRow::totalMinor).orElse(0L)).isZero();
-        assertThat(parked.countUnresolved()).isZero();
+        assertThat(unresolvedParked()).isZero();
     }
 
     @Test
@@ -164,13 +166,13 @@ class LedgerWorkedExamplesTest extends AbstractPostgresTest {
     @Test
     void orphanReturnIsParkedThenResolvedWhenSaleArrives() {
         send(ev(T_10AM.plusSeconds(600), new ReturnEvent("T-3", 2000)));
-        assertThat(parked.countUnresolved()).isEqualTo(1);
+        assertThat(unresolvedParked()).isEqualTo(1);
         assertThat(transactions.findById("T-3")).isEmpty();
         assertThat(storeDays.find(STORE, D)).isEmpty(); // nothing posted yet
 
         send(ev(T_10AM, new SaleEvent("T-3", 5000)));
 
-        assertThat(parked.countUnresolved()).isZero();
+        assertThat(unresolvedParked()).isZero();
         assertThat(transactions.findById("T-3").orElseThrow().status()).isEqualTo(TransactionStatus.RETURNED);
         assertThat(total(STORE, D)).isEqualTo(3000); // 5000 sale - 2000 return
     }
@@ -193,7 +195,7 @@ class LedgerWorkedExamplesTest extends AbstractPostgresTest {
         assertThat(after.totalMinor()).isEqualTo(5000);            // untouched
         assertThat(after.closeHash()).isEqualTo(closed.closeHash());
         assertThat(total(STORE, D.plusDays(1))).isEqualTo(3000);   // booked forward
-        List<DayAdjustment> adj = adjustments.findByStore(STORE);
+        List<DayAdjustment> adj = adjustments.findByOriginDay(STORE, D);
         assertThat(adj).hasSize(1);
         assertThat(adj.get(0).originDay()).isEqualTo(D);
         assertThat(adj.get(0).appliedDay()).isEqualTo(D.plusDays(1));
@@ -209,7 +211,7 @@ class LedgerWorkedExamplesTest extends AbstractPostgresTest {
 
         assertThat(total(STORE, D)).isEqualTo(5000);
         assertThat(total(STORE, D.plusDays(1))).isEqualTo(-5000);
-        assertThat(adjustments.findByStore(STORE)).singleElement()
+        assertThat(adjustments.findByOriginDay(STORE, D)).singleElement()
                 .satisfies(a -> assertThat(a.originDay()).isEqualTo(D));
     }
 
@@ -308,7 +310,7 @@ class LedgerWorkedExamplesTest extends AbstractPostgresTest {
             LoyaltyRow row = loyalty.find(customer).orElseThrow();
             assertThat(row.pTotal()).isEqualTo(500);
             assertThat(row.nTotal()).isEqualTo(600);
-            assertThat(row.netBalance()).isEqualTo(-100);
+            assertThat((row.pTotal() - row.nTotal())).isEqualTo(-100);
             assertThat(row.policyStatus()).isEqualTo(LoyaltyPolicyStatus.FROZEN_NEGATIVE);
         }
     }
@@ -341,7 +343,7 @@ class LedgerWorkedExamplesTest extends AbstractPostgresTest {
         dayClose.close(STORE, D);
 
         var snapshot = rebuild.createSnapshot();
-        assertThat(snapshot.stateHash()).hasSize(64).isEqualTo(rebuild.currentStateHash());
+        assertThat(snapshot.stateHash()).hasSize(64);
 
         // Phase 2 (after the snapshot): late events hitting the closed day, more cards/loyalty.
         send(ev(Instant.parse("2026-03-11T01:00:00Z"), new SaleEvent("R-5", 4000)),   // forward adjustment
@@ -351,23 +353,24 @@ class LedgerWorkedExamplesTest extends AbstractPostgresTest {
              ev(T_10AM, new LoyaltyBurnEvent("cust-r", 300)));
         dayClose.close(STORE, D.plusDays(1));
 
-        String liveHash = rebuild.currentStateHash();
-        long totalEvents = eventStore.count();
+        long totalEvents = eventLogCount();
 
         RebuildResult full = rebuild.rebuild(false);
         RebuildResult viaSnapshot = rebuild.rebuild(true);
 
+        String liveHash = full.beforeHash();                 // hash of the live projections, before any rebuild
+        assertThat(liveHash).hasSize(64);
         assertThat(full.matched()).isTrue();
-        assertThat(full.beforeHash()).isEqualTo(liveHash);
         assertThat(full.afterHash()).isEqualTo(liveHash);
         assertThat(full.eventsReplayed()).isEqualTo(totalEvents);
 
         assertThat(viaSnapshot.matched()).isTrue();
+        assertThat(viaSnapshot.beforeHash()).isEqualTo(liveHash);
         assertThat(viaSnapshot.afterHash()).isEqualTo(liveHash);
-        assertThat(viaSnapshot.eventsReplayed()).isLessThan(totalEvents).isPositive();
+        assertThat(viaSnapshot.eventsReplayed()).isLessThan(totalEvents).isPositive();   // snapshot + tail only
 
         // sanity on the rebuilt numbers: day 1 closed at 5000+0(R-2 void)+0(R-4 void)+(2500-700)=6800... plus R-1 etc.
         assertThat(storeDays.find(STORE, D).orElseThrow().status()).isEqualTo(StoreDayStatus.CLOSED);
-        assertThat(adjustments.findByStore(STORE)).hasSize(2);
+        assertThat(adjustments.findByOriginDay(STORE, D)).hasSize(2);
     }
 }

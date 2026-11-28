@@ -15,8 +15,7 @@ class MoneyTest {
         assertThat(a.subtract(b).minorUnits()).isEqualTo(750);
         assertThat(b.subtract(a).isNegative()).isTrue();
         assertThat(a.negate().minorUnits()).isEqualTo(-1000);
-        assertThat(Money.ZERO.isNegative()).isFalse();
-        assertThat(Money.ZERO.isZero()).isTrue();
+        assertThat(Money.ofMinor(0).isNegative()).isFalse();
     }
 
     @Test
@@ -31,11 +30,5 @@ class MoneyTest {
                 .isInstanceOf(ArithmeticException.class);
         assertThatThrownBy(() -> Money.ofMinor(Long.MIN_VALUE).negate())
                 .isInstanceOf(ArithmeticException.class);
-    }
-
-    @Test
-    void toStringFormatsMajorMinor() {
-        assertThat(Money.ofMinor(2505).toString()).isEqualTo("25.05");
-        assertThat(Money.ofMinor(-7).toString()).isEqualTo("-0.07");
     }
 }

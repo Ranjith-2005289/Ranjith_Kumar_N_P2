@@ -4,7 +4,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -308,9 +307,5 @@ final class ChaosLoadRunner {
 
     private static void log(String msg) {
         System.out.println("[harness " + Instant.now().toString().substring(11, 19) + "] " + msg);
-    }
-
-    List<String> lostErrors() {
-        return new ArrayList<>(res.lostBatchErrors);
     }
 }

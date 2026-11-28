@@ -1,34 +1,18 @@
 package com.aptos.ledger.domain;
 
 /**
- * PN-Counter: earn only grows P, burn only grows N, so applying a set of (deduplicated) events
- * in any order yields the same {@code netBalance = P - N}. A negative net balance freezes the account.
+ * PN-Counter state of one loyalty account: {@code pTotal} only ever grows with EARN events, {@code nTotal} only with
+ * BURN events, so after per-event dedup the net balance {@code P - N} is independent of arrival order.
+ * <p>Negative-balance policy: offline burns are always accepted (the points were already redeemed at the till); a
+ * negative net balance marks the account {@link LoyaltyPolicyStatus#FROZEN_NEGATIVE} (logged as an alert) and it
+ * returns to {@code ACTIVE} once the net balance is back at {@code >= 0}.
  */
-public class LoyaltyPNCounter {
+public record LoyaltyPNCounter(long pTotal, long nTotal) {
 
-    private long pTotal;
-    private long nTotal;
-
-    public LoyaltyPNCounter() {
-        this(0, 0);
-    }
-
-    public LoyaltyPNCounter(long pTotal, long nTotal) {
+    public LoyaltyPNCounter {
         if (pTotal < 0 || nTotal < 0) {
             throw new IllegalArgumentException("P/N totals must be >= 0");
         }
-        this.pTotal = pTotal;
-        this.nTotal = nTotal;
-    }
-
-    public void earn(long points) {
-        requirePositive(points);
-        pTotal = Math.addExact(pTotal, points);
-    }
-
-    public void burn(long points) {
-        requirePositive(points);
-        nTotal = Math.addExact(nTotal, points);
     }
 
     public long netBalance() {
@@ -37,14 +21,5 @@ public class LoyaltyPNCounter {
 
     public LoyaltyPolicyStatus policyStatus() {
         return netBalance() < 0 ? LoyaltyPolicyStatus.FROZEN_NEGATIVE : LoyaltyPolicyStatus.ACTIVE;
-    }
-
-    public long pTotal() { return pTotal; }
-    public long nTotal() { return nTotal; }
-
-    private static void requirePositive(long points) {
-        if (points <= 0) {
-            throw new IllegalArgumentException("points must be positive, was " + points);
-        }
     }
 }

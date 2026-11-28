@@ -87,7 +87,7 @@ final class TerminalSimulator {
      * Turns terminal queues into the arrival schedule (sorted by virtual time): ordinary flushes (large when a store
      * outage ended), probe groups, the gift-card seed + race batches, and re-sent duplicates.
      */
-    List<Batch> buildBatches(Random rng, List<List<SimEvent>> probeGroups, double dupRate, int dupTarget,
+    List<Batch> buildBatches(Random rng, List<List<SimEvent>> probeGroups, List<SimEvent> forcedTriples, int dupTarget,
                              Instant stressTime, Supplier<UUID> batchIds) {
         List<Batch> out = new ArrayList<>();
 
@@ -145,47 +145,68 @@ final class TerminalSimulator {
             out.add(b);
         }
 
-        // 4. exact duplicates: same event_id re-sent later in a different batch (lost-ack retries, replays)
-        List<SimEvent> unique = allQueued();
-        List<SimEvent> pool = new ArrayList<>(unique);
+        // 4. exact duplicates: the same event_id re-sent later in other batches (lost acks, replays, two replicas).
+        //    Most are sent twice in total; some (incl. the PDF's e-101) arrive THREE times.
+        record Copy(SimEvent event, Instant arrival) {}
+        List<SimEvent> pool = new ArrayList<>(allQueued());
+        pool.removeAll(forcedTriples);
         Collections.shuffle(pool, rng);
-        List<SimEvent> dups = pool.subList(0, Math.min(dupTarget, pool.size()));
-        Map<String, List<SimEvent>> dupByStore = new LinkedHashMap<>();
-        Map<UUID, Instant> dupArrival = new HashMap<>();
-        for (SimEvent e : dups) {
+        int triples = tripleCount(dupTarget);
+        int singles = dupTarget - 2 * forcedTriples.size() - 2 * triples;
+        if (singles < 0 || triples + singles > pool.size()) {
+            throw new IllegalStateException("cannot place " + dupTarget + " duplicate sends");
+        }
+        List<Copy> copies = new ArrayList<>();
+        for (SimEvent e : forcedTriples) {
+            copies.add(new Copy(e, e.arrival.plus(Duration.ofMinutes(3))));
+            copies.add(new Copy(e, e.arrival.plus(Duration.ofMinutes(45))));     // outside the 30-min dup-batch window
+        }
+        for (int i = 0; i < triples + singles; i++) {
+            SimEvent e = pool.get(i);
+            copies.add(new Copy(e, e.arrival.plus(Duration.ofMinutes(20 + rng.nextInt(460)))));
+            if (i < triples) {
+                copies.add(new Copy(e, e.arrival.plus(Duration.ofMinutes(500 + rng.nextInt(400)))));
+            }
+        }
+        Map<String, List<Copy>> dupByStore = new LinkedHashMap<>();
+        for (Copy c : copies) {
+            SimEvent e = c.event();
             if (e.stream == SimEvent.Stream.SEED || e.stream == SimEvent.Stream.STRESS) {
                 out.add(new Batch(batchIds.get(), null, List.of(e),
                         stressTime.plusMillis(20).plusNanos(rng.nextInt(900_000)), false, "GC-DUP"));
             } else {
-                dupArrival.put(e.eventId, e.arrival.plus(Duration.ofMinutes(20 + rng.nextInt(460))));
-                dupByStore.computeIfAbsent(e.storeId, s -> new ArrayList<>()).add(e);
+                dupByStore.computeIfAbsent(e.storeId, st -> new ArrayList<>()).add(c);
             }
         }
         for (var entry : dupByStore.entrySet()) {
-            List<SimEvent> list = new ArrayList<>(entry.getValue());
-            list.sort(Comparator.comparing((SimEvent e) -> dupArrival.get(e.eventId)).thenComparing(e -> e.eventId));
+            List<Copy> list = new ArrayList<>(entry.getValue());
+            list.sort(Comparator.comparing(Copy::arrival).thenComparing(c -> c.event().eventId));
             List<SimEvent> group = new ArrayList<>();
             Instant start = null;
-            for (SimEvent e : list) {
-                Instant t = dupArrival.get(e.eventId);
-                if (!group.isEmpty() && (group.size() >= 300 || Duration.between(start, t).toMinutes() > 30)) {
-                    out.add(new Batch(batchIds.get(), entry.getKey(), group, dupArrival.get(group.get(group.size() - 1).eventId),
-                            false, "DUP"));
+            Instant last = null;
+            for (Copy c : list) {
+                if (!group.isEmpty() && (group.size() >= 300 || Duration.between(start, c.arrival()).toMinutes() > 30)) {
+                    out.add(new Batch(batchIds.get(), entry.getKey(), group, last, false, "DUP"));
                     group = new ArrayList<>();
                 }
                 if (group.isEmpty()) {
-                    start = t;
+                    start = c.arrival();
                 }
-                group.add(e);
+                group.add(c.event());
+                last = c.arrival();
             }
             if (!group.isEmpty()) {
-                out.add(new Batch(batchIds.get(), entry.getKey(), group, dupArrival.get(group.get(group.size() - 1).eventId),
-                        false, "DUP"));
+                out.add(new Batch(batchIds.get(), entry.getKey(), group, last, false, "DUP"));
             }
         }
 
         out.sort(Comparator.comparing(Batch::virtualTime));
         return out;
+    }
+
+    /** Number of randomly chosen events that are sent three times (the rest of the duplicates are sent twice). */
+    static int tripleCount(int dupTarget) {
+        return Math.max(1, dupTarget / 40);
     }
 
     private static boolean sameFlush(List<SimEvent> group, SimEvent next) {

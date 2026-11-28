@@ -9,13 +9,6 @@ public enum StoreDayStatus {
         return this == OPEN && next == CLOSED;
     }
 
-    public StoreDayStatus transitionTo(StoreDayStatus next) {
-        if (!canTransitionTo(next)) {
-            throw new IllegalStateTransitionException("StoreDay " + this + " -> " + next);
-        }
-        return next;
-    }
-
     public boolean acceptsDirectPostings() {
         return this == OPEN;
     }

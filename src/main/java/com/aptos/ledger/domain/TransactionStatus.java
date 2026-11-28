@@ -22,8 +22,4 @@ public enum TransactionStatus {
         }
         return next;
     }
-
-    public boolean isTerminal() {
-        return allowedNext().isEmpty();
-    }
 }

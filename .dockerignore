@@ -1,0 +1,7 @@
+.git
+.github
+target
+harness
+src/test
+*.md
+**/.DS_Store

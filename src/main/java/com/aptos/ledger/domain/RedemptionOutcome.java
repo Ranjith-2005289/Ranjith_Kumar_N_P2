@@ -16,8 +16,4 @@ public record RedemptionOutcome(long appliedMinor, long shortfallMinor, boolean 
     public RedemptionOutcome(long appliedMinor, long shortfallMinor) {
         this(appliedMinor, shortfallMinor, false);
     }
-
-    public long totalMinor() {
-        return appliedMinor + shortfallMinor;
-    }
 }

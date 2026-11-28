@@ -4,7 +4,6 @@ import com.aptos.ledger.application.port.DayAdjustmentRepository;
 import com.aptos.ledger.application.port.DayAdjustmentRepository.DayAdjustment;
 import com.aptos.ledger.application.port.StoreDayRepository;
 import com.aptos.ledger.application.port.StoreDayRepository.StoreDayRow;
-import com.aptos.ledger.domain.StoreDayStatus;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.util.Optional;
@@ -33,7 +32,7 @@ public class DayClosePostingService {
             return;
         }
         Optional<StoreDayRow> row = storeDays.findForUpdate(storeId, originDay);
-        boolean closed = row.map(r -> r.status() == StoreDayStatus.CLOSED)
+        boolean closed = row.map(r -> !r.status().acceptsDirectPostings())
                 .orElseGet(() -> storeDays.existsClosedAfter(storeId, originDay));
         if (!closed) {
             if (row.isEmpty()) {

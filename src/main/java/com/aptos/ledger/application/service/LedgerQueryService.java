@@ -15,6 +15,7 @@ import com.aptos.ledger.application.port.TransactionRepository;
 import com.aptos.ledger.application.port.TransactionRepository.TxnRow;
 import com.aptos.ledger.domain.GiftCard;
 import com.aptos.ledger.domain.GiftCardStatus;
+import com.aptos.ledger.domain.LoyaltyPNCounter;
 import com.aptos.ledger.domain.LoyaltyPolicyStatus;
 import com.aptos.ledger.domain.RedemptionOutcome;
 import java.time.Instant;
@@ -43,8 +44,10 @@ public class LedgerQueryService {
 
     public record TransactionView(TxnRow transaction, List<EventSummary> history) {}
 
-    public record GiftCardView(String cardId, long balanceMinor, GiftCardStatus status, long offlineCapMinor,
-                               long offlineSpentMinor, long totalShortfallMinor, List<RedemptionRow> redemptions) {}
+    /** {@code overspendMinor}: how far the card is overdrawn (0 if not): the figure to report after offline stores sync. */
+    public record GiftCardView(String cardId, long balanceMinor, long overspendMinor, GiftCardStatus status,
+                               long offlineCapMinor, long offlineSpentMinor, long totalShortfallMinor,
+                               List<RedemptionRow> redemptions) {}
 
     public record LoyaltyView(String customerId, long pTotal, long nTotal, long netBalance,
                               LoyaltyPolicyStatus policyStatus) {}
@@ -102,13 +105,17 @@ public class LedgerQueryService {
     public GiftCardView giftCard(String cardId) {
         GiftCard card = giftCards.findById(cardId).orElseThrow(() -> new NotFoundException("Gift card", cardId));
         List<RedemptionRow> rows = redemptions.findByCard(cardId);
-        return new GiftCardView(card.cardId(), card.balanceMinor(), card.status(), card.offlineCapMinor(),
+        return new GiftCardView(card.cardId(), card.balanceMinor(), card.overspendMinor(), card.status(), card.offlineCapMinor(),
                 card.offlineSpentMinor(), rows.stream().mapToLong(RedemptionRow::shortfallMinor).sum(), rows);
     }
 
     public LoyaltyView loyalty(String customerId) {
         return loyalty.find(customerId)
-                .map(r -> new LoyaltyView(r.customerId(), r.pTotal(), r.nTotal(), r.netBalance(), r.policyStatus()))
+                .map(r -> {
+                    LoyaltyPNCounter counter = new LoyaltyPNCounter(r.pTotal(), r.nTotal());
+                    return new LoyaltyView(r.customerId(), counter.pTotal(), counter.nTotal(), counter.netBalance(),
+                            counter.policyStatus());
+                })
                 .orElseThrow(() -> new NotFoundException("Loyalty account", customerId));
     }
 

@@ -40,12 +40,6 @@ public class JdbcParkedReturnRepository implements ParkedReturnRepository {
     }
 
     @Override
-    public long countUnresolved() {
-        Long n = jdbc.queryForObject("SELECT COUNT(*) FROM parked_returns WHERE resolved_at IS NULL", Long.class);
-        return n == null ? 0 : n;
-    }
-
-    @Override
     public boolean existsByEventId(UUID eventId) {
         Boolean b = jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM parked_returns WHERE event_id = ?)", Boolean.class, eventId);
         return Boolean.TRUE.equals(b);

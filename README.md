@@ -56,7 +56,7 @@ curl -s http://localhost:8080/api/v1/stores/store-1/days/2026-03-10
 docker compose down -v            # stop and remove containers + data volume
 ```
 
-### 2. Run the tests (57)
+### 2. Run the tests (58)
 
 ```bash
 mvn clean test        # needs Docker running: integration tests start PostgreSQL 16 via Testcontainers (~1-2 min)
@@ -64,10 +64,10 @@ mvn clean test        # needs Docker running: integration tests start PostgreSQL
 
 | Suite | Tests |
 |---|---|
-| Domain unit tests (`Money`, `BusinessDayResolver`, `GiftCard`, `LoyaltyPNCounter`, state/events) | 29 |
+| Domain unit tests (`Money`, `BusinessDayResolver`, `GiftCard`, `LoyaltyPNCounter`, state/events) | 27 |
 | Worked examples against real PostgreSQL + Flyway (duplicates ×3, void/orphan return before sale, post-close sale, offline + concurrent online double-spend, loyalty orders, rebuild hashes, append-only trigger) | 13 |
 | REST API (MockMvc on real PostgreSQL: status codes, validation, `X-Served-By`, end-to-end flows) | 12 |
-| Error-mapping unit tests (409 / 503 / 500) | 3 |
+| Error-mapping (409 / 503 / 500) and loyalty-policy audit-log unit tests | 6 |
 
 ### 3. Run the 100,000-event chaos & invariant harness
 
@@ -79,34 +79,39 @@ mvn clean test        # needs Docker running: integration tests start PostgreSQL
 ./harness/run_harness.sh --help       # --events N --seed S --workers W --read-rps R --container NAME
 ```
 
-It generates 88,000 unique + 12,000 (12%) exact-duplicate events shuffled over 48 h (3% orphan returns, voids before sales, 20 store outages flushed hours late, mid-run 02:00 day closes with late events still in flight, 40 gift cards spent at 2-5 offline stores while online redemptions race them, 200 loyalty accounts driven negative and back), replays them through simulated terminals that enforce the local $25 offline cap, and then checks the live API against an independent in-memory oracle. Verified result (default run, exit code 0; the `--chaos` run also passed 8/8):
+It generates 88,000 unique + 12,000 (12%) exact-duplicate events shuffled over 48 h (3% orphan returns, voids before sales, 20 store outages flushed hours late, mid-run 02:00 day closes with late events still in flight, 40 gift cards spent at 2-5 offline stores while online redemptions race them, 200 loyalty accounts driven negative and back), replays them through simulated terminals that enforce the local $25 offline cap, and then checks the live API against an independent in-memory oracle. Verified result on a freshly built stack (this is the `--chaos` run, with `app-1` killed and restarted mid-run, exit code 0; the default run passes the same 9 checks):
 
 ```
 #    Invariant                                                  Result
 1    Store-day checksum vs independent oracle                   PASS
-     27 store-days compared, 0 discrepancies (0 minor units)
+     30 store-days compared, 0 discrepancies (0 minor units)
 3    Day-close immutability (late events -> adjustments only)   PASS
-     16 closed store-days: 0 mutated; 4298 post-close events booked as forward adjustments
+     18 closed store-days: 0 mutated; 4244 post-close events booked as forward adjustments
+W    Assessment worked examples (p.6), exact values             PASS
+     duplicate x3 counted once (+1250); void-before-sale net 0; orphan return parked then resolved
+     (net 1500); Monday closed total 2750 unchanged with same close_hash; +450 adjustment booked
+     Tuesday, linked to Monday; offline $25+$25 on $30 -> -2000 OVERDRAWN, overspend 2000 reported;
+     online 2 x $20 on $30 -> 1 applied, 1 declined, balance 1000; loyalty 500-300-300 = -100
 2    Read isolation under 50 RPS load                           PASS
-     2362 reads (50.0/s); HTTP 5xx=0, partial-batch observations=0
+     2557 reads (50.0/s); HTTP 5xx=0, I/O errors=0, partial-batch observations=0
 4    Gift-card overspend bound (zero online overspend)          PASS
-     40 cards: 127 racing online redemptions declined; 40 overdrawn, all flagged OVERDRAWN;
-     max overspend 8600 <= offline terminals x 2500
+     40 cards: 128 racing online redemptions declined; 38 overdrawn, all flagged OVERDRAWN;
+     max overspend 8900 <= offline terminals x 2500
 +    Loyalty PN-counter convergence                             PASS
-     200 accounts (79 ended negative), 0 mismatches vs oracle
+     200 accounts (82 ended negative), 0 mismatches vs oracle
 +    Every parked VOID/RETURN resolved                          PASS
 +    Exactly-once ingestion, zero lost batches                  PASS
      accepted 88000 (unique=88000), duplicates skipped 12000, lost batches=0
 5    Deterministic rebuild SHA-256 proof                        PASS
-     full rebuild and snapshot+tail rebuild both -> 60aedaa78d6fa85c… matched=true
-RESULT: PASS  (8/8 checks)  exit code 0
+     full rebuild and snapshot+tail rebuild both -> f80d4210f1d79931… matched=true
+RESULT: PASS  (9/9 checks)  exit code 0
 ```
 
 Each run prefixes its ids with a run id, so reruns against a non-empty database stay independent.
 
 ## API reference
 
-Base URL `http://localhost:8080`. Errors are RFC 7807 problem details: **400** validation / malformed body, **404** unknown id, **409** domain conflict, **503** (+ `Retry-After`) when serialization retries are exhausted (the batch is idempotent, so just resend it).
+Base URL `http://localhost:8080`. Errors are RFC 7807 problem details: **400** validation / malformed body (including an attempt to inject `DAY_CLOSE`), **404** unknown id, **503** (+ `Retry-After`) when serialization retries are exhausted (the batch is idempotent, so just resend it). **409** is reserved for a domain-rule violation escaping the handlers; none occurs in normal flows, because a declined online gift-card redemption is *recorded* (`outcome=DECLINED`, `reason=INSUFFICIENT_FUNDS`) and answered `200`, never an error.
 
 | Method & path | Purpose |
 |---|---|
@@ -114,8 +119,8 @@ Base URL `http://localhost:8080`. Errors are RFC 7807 problem details: **400** v
 | `GET /api/v1/stores/{storeId}/days/{businessDay}` | Status, `totalMinor`, `closeHash`, adjustments applied *to* the day and originating *from* it |
 | `GET /api/v1/stores/{storeId}/totals` | All business days and the net total |
 | `GET /api/v1/transactions/{txnId}` | Transaction status plus its event history |
-| `GET /api/v1/gift-cards/{cardId}` | Balance, status (ACTIVE/OVERDRAWN/BLOCKED), cap, redemption history with shortfalls/flags |
-| `GET /api/v1/loyalty/{customerId}` | `pTotal`, `nTotal`, `netBalance`, `policyStatus` |
+| `GET /api/v1/gift-cards/{cardId}` | Balance, `overspendMinor` (the amount to report once offline stores sync), status (ACTIVE/OVERDRAWN/BLOCKED), cap, redemption history with shortfalls/flags |
+| `GET /api/v1/loyalty/{customerId}` | `pTotal`, `nTotal`, `netBalance`, `policyStatus` (`FROZEN_NEGATIVE` when net < 0: offline burns are always accepted, the transition is logged as an alert, and earns lift it at net ≥ 0) |
 | `GET /api/v1/exceptions` | Unresolved parked returns, OVERDRAWN cards, `CAP_EXCEEDED_OFFLINE` redemptions |
 | `POST /api/v1/stores/{storeId}/days/{businessDay}/close` | Close a business day (idempotent; recorded as a `DAY_CLOSE` event) |
 | `POST /api/v1/admin/snapshots` | Create a point-in-time snapshot (`stateHash`, `asOfGlobalPos`) |
@@ -132,18 +137,21 @@ Business day = event time − 2 h (store time zone via `ledger.store-zone`, defa
 
 - **Single-node PostgreSQL is the write bottleneck.** Using one database as event store *and* projection store means an event and its effects commit in one ACID transaction (no dual writes, no outbox, no cross-system exactly-once), at the price of one write path and no independently scalable consumers. 50 RPS reads and ~2,000 events/s sustained writes were comfortable in testing.
 - **Replay order vs. concurrent online gift-card races.** When two online redemptions race for the last dollars of a card, the live winner is whichever transaction takes the row lock first; a rebuild replays in `global_pos` order, which can pick a different winner / declined redemption. Balances, statuses and every hashed projection are identical either way (this is what the SHA-256 proof covers), but the per-redemption APPLIED/DECLINED tie-break is not guaranteed to be reproduced.
-- **Offline gift-card overspend is bounded, not prevented.** Each offline terminal enforces the $25 (`2500`) cap locally but cannot see other stores, so worst-case overspend per card is `offline_terminals × offline_cap_minor`; it is always accepted into the ledger, flagged `OVERDRAWN` with the exact `shortfall_minor`. A lower cap cuts fraud exposure but declines more legitimate offline purchases (customer friction); a higher cap does the reverse.
+- **Offline gift-card overspend is bounded, not prevented, and the bound scales with the number of offline stores.** Each offline terminal enforces the $25 (`2500`, configurable per card) cap locally but cannot see other stores, so the worst case per card is *(number of terminals that accepted it offline) × cap − balance*: $20 for the worked example (two stores, $30 card) and at most 5 × $25 = $125 in the 2-5 store scenario. That is a provable bound only if the number of offline stores per card is bounded operationally; the ledger does not (cannot) enforce it. Every offline redemption is accepted (the customer already left) and the card is flagged `OVERDRAWN` with the exact `overspendMinor`. A lower cap cuts fraud exposure but declines more legitimate offline purchases (customer friction); a higher cap does the reverse. Making the limit independent of the store count needs balance leases (see below).
 - **Snapshots and rebuilds briefly pause writes.** They take an exclusive PostgreSQL advisory lock (ingestion holds the shared one) so a snapshot can never miss an uncommitted lower-position event; a rebuild also replays the whole log in memory inside one transaction, so it is an operator action, not a hot path.
 - **Contention shows up as 503 + retry.** Batches run at `SERIALIZABLE` and are retried up to 20 times with jittered backoff; under extreme contention the API answers 503 and the (idempotent) client resends.
+- **`BLOCKED` gift cards** are honoured (online redemptions are declined with `CARD_BLOCKED`, offline ones are still recorded) but no endpoint sets that status; it is an operator/database action.
+- **Nginx resolves `app-1`/`app-2` once at startup.** A restarted container normally keeps its Docker network address, but a replica that comes back on a *different* address would not be picked up until Nginx is reloaded.
 - Out of scope: authentication beyond network isolation, multi-currency, multi-region, per-store time zones.
 
 ## What I would do next with another week
 
-1. **CDC / Kafka outbox streaming:** publish `event_log` (ordered by `global_pos`) through Debezium or an outbox relay so read models and analytics scale independently of the write path.
-2. **Partition `event_log` by month** (and archive cold partitions) to keep the write path, indexes and replays fast as history grows; snapshots already bound replay length.
-3. **Scheduled snapshot + shadow-rebuild verification worker:** nightly, rebuild into shadow tables off the hot path, compare SHA-256 against live, alert on drift, and only then promote the snapshot, so verification never needs the exclusive lock in production.
-4. **Cryptographic terminal identity:** per-terminal signing keys with signed batches (and key rotation) so a compromised or cloned terminal cannot forge offline redemptions.
-5. Smaller items: streaming/paged rebuild, per-store time zones, load-test the `max_fails`/retry tuning on multi-host deployments, and OpenAPI docs generated from the controllers.
+1. **Balance leases (escrow) for gift cards:** let a terminal approve a card offline only against a lease granted by the ledger, with the sum of leases per card capped at `balance + limit`, so the overspend limit is independent of how many stores are offline.
+2. **CDC / Kafka outbox streaming:** publish `event_log` (ordered by `global_pos`) through Debezium or an outbox relay so read models and analytics scale independently of the write path.
+3. **Partition `event_log` by month** (and archive cold partitions) to keep the write path, indexes and replays fast as history grows; snapshots already bound replay length.
+4. **Scheduled snapshot + shadow-rebuild verification worker:** nightly, rebuild into shadow tables off the hot path, compare SHA-256 against live, alert on drift, and only then promote the snapshot, so verification never needs the exclusive lock in production.
+5. **Cryptographic terminal identity:** per-terminal signing keys with signed batches (and key rotation) so a compromised or cloned terminal cannot forge offline redemptions.
+6. Smaller items: Nginx service discovery (DNS re-resolution), an operator endpoint to block/unblock cards, streaming/paged rebuild, per-store time zones, load-test the `max_fails`/retry tuning on multi-host deployments, and OpenAPI docs generated from the controllers.
 
 ## Repository layout
 
@@ -151,6 +159,6 @@ Business day = event time − 2 h (store time zone via `ledger.store-zone`, defa
 DESIGN.md · README.md · docker-compose.yml · Dockerfile · nginx.conf · pom.xml
 src/main/java/com/aptos/ledger/{domain, application/{port,handler,service}, infrastructure/persistence, api, config}
 src/main/resources/{application.yml, db/migration/V1__init_schema.sql}
-src/test/java/com/aptos/ledger/{domain, integration, api}      # 57 tests
+src/test/java/com/aptos/ledger/{domain, integration, api}      # 58 tests
 harness/                                                      # standalone 100k-event chaos + invariant harness
 ```

@@ -41,8 +41,6 @@ final class Oracle {
     final Map<String, Long> storeNet = new TreeMap<>();
     final Map<String, GiftExpect> gifts = new TreeMap<>();
     final Map<String, long[]> loyalty = new TreeMap<>();   // {pTotal, nTotal}
-    long voidedSales;
-    long returnedSales;
 
     static Oracle compute(List<SimEvent> unique) {
         Oracle o = new Oracle();
@@ -57,7 +55,7 @@ final class Oracle {
             switch (e.kind) {
                 case SALE -> {
                     if (voided.contains(e.ref)) {
-                        o.voidedSales++;                         // sale and void cancel exactly
+                        // sale and void cancel exactly
                         o.add(e.storeId, Days.businessDay(e.occurredAt), 0);
                     } else {
                         o.add(e.storeId, Days.businessDay(e.occurredAt), e.amount);
@@ -65,7 +63,6 @@ final class Oracle {
                 }
                 case RETURN -> {
                     if (saleByTxn.containsKey(e.ref) && !voided.contains(e.ref) && returned.add(e.ref)) {
-                        o.returnedSales++;
                         o.add(e.storeId, Days.businessDay(e.occurredAt), -e.amount);
                     }
                 }
