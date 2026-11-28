@@ -19,7 +19,7 @@ public class GiftCard {
 
     private final String cardId;
     private final long offlineCapMinor;
-    private final long overspendLimitMinor;
+    private long overspendLimitMinor;
     private Money balance;
     private long offlineSpentMinor;
     private GiftCardStatus status;
@@ -117,6 +117,14 @@ public class GiftCard {
     public long balanceMinor() { return balance.minorUnits(); }
     public long offlineCapMinor() { return offlineCapMinor; }
     public long overspendLimitMinor() { return overspendLimitMinor; }
+
+    /** Only legal while no lease has been granted (the caller checks), otherwise promised funds could be uncovered. */
+    public void changeOverspendLimit(long newLimitMinor) {
+        if (newLimitMinor < 0) {
+            throw new IllegalArgumentException("overspendLimitMinor must be >= 0, was " + newLimitMinor);
+        }
+        this.overspendLimitMinor = newLimitMinor;
+    }
     public long offlineSpentMinor() { return offlineSpentMinor; }
     public GiftCardStatus status() { return status; }
 }

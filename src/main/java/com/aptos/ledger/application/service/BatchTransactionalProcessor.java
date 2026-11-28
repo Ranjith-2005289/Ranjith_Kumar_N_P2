@@ -2,6 +2,8 @@ package com.aptos.ledger.application.service;
 
 import com.aptos.ledger.application.handler.EventHandlerRegistry;
 import com.aptos.ledger.application.port.EventStoreRepository;
+import com.aptos.ledger.application.port.GiftCardRedemptionRepository;
+import com.aptos.ledger.application.port.GiftCardRedemptionRepository.RedemptionRow;
 import com.aptos.ledger.application.port.GiftCardRepository;
 import com.aptos.ledger.application.port.LedgerLockRepository;
 import com.aptos.ledger.application.port.ParkedReturnRepository;
@@ -12,7 +14,13 @@ import com.aptos.ledger.domain.PosEvent.GiftCardLoadEvent;
 import com.aptos.ledger.domain.PosEvent.GiftCardRedeemEvent;
 import com.aptos.ledger.domain.PosEvent.ReturnEvent;
 import com.aptos.ledger.domain.PosEvent.VoidEvent;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.SortedSet;
 import java.util.TreeSet;
 import org.springframework.stereotype.Component;
@@ -31,10 +39,12 @@ public class BatchTransactionalProcessor {
     private final GiftCardRepository giftCards;
     private final LedgerLockRepository ledgerLock;
     private final ParkedReturnRepository parkedReturns;
+    private final GiftCardRedemptionRepository redemptions;
 
     public BatchTransactionalProcessor(EventStoreRepository eventStore, EventHandlerRegistry registry,
                                        GiftCardRepository giftCards, LedgerLockRepository ledgerLock,
-                                       ParkedReturnRepository parkedReturns) {
+                                       ParkedReturnRepository parkedReturns, GiftCardRedemptionRepository redemptions) {
+        this.redemptions = redemptions;
         this.eventStore = eventStore;
         this.registry = registry;
         this.giftCards = giftCards;
@@ -62,7 +72,11 @@ public class BatchTransactionalProcessor {
         int applied = 0;
         int duplicates = 0;
         int parked = 0;
+        Set<UUID> redeemEventIds = new LinkedHashSet<>();
         for (EventEnvelope<? extends PosEvent> env : batch) {
+            if (env.payload() instanceof GiftCardRedeemEvent) {
+                redeemEventIds.add(env.eventId());
+            }
             if (!eventStore.insertIfAbsent(env)) {
                 duplicates++;       // duplicate: skip ALL side effects
                 continue;
@@ -74,6 +88,24 @@ public class BatchTransactionalProcessor {
                 parked++;
             }
         }
-        return new BatchResult(batch.get(0).batchId(), batch.size(), applied, duplicates, parked);
+        return new BatchResult(batch.get(0).batchId(), batch.size(), applied, duplicates, parked,
+                redemptionOutcomes(redeemEventIds));
+    }
+
+    /** The decision recorded for each redeem event (a replayed event returns its original outcome), card rows locked. */
+    private List<RedemptionResult> redemptionOutcomes(Set<UUID> redeemEventIds) {
+        if (redeemEventIds.isEmpty()) {
+            return List.of();
+        }
+        Map<UUID, RedemptionRow> rows = new HashMap<>();
+        redemptions.findByEventIds(redeemEventIds).forEach(r -> rows.put(r.eventId(), r));
+        Map<String, Long> balances = new HashMap<>();
+        List<RedemptionResult> out = new ArrayList<>();
+        for (UUID id : redeemEventIds) {
+            RedemptionRow r = rows.get(id);
+            long balance = balances.computeIfAbsent(r.cardId(), c -> giftCards.findById(c).orElseThrow().balanceMinor());
+            out.add(new RedemptionResult(id, r.cardId(), r.outcome(), r.reason(), r.flag(), r.shortfallMinor(), balance));
+        }
+        return out;
     }
 }

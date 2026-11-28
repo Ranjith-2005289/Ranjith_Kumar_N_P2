@@ -37,6 +37,8 @@ management:
 ledger:
   instance-id: ${INSTANCE_ID:local}
   store-zone: UTC
+  gift-card:
+    default-overspend-limit-minor: ${GIFT_CARD_OVERSPEND_LIMIT_MINOR:2500}   # hard offline overspend cap for new cards
   auto-close:
     enabled: ${LEDGER_AUTO_CLOSE_ENABLED:true}      # close OPEN days older than the current business day
     interval-ms: ${LEDGER_AUTO_CLOSE_INTERVAL_MS:30000}

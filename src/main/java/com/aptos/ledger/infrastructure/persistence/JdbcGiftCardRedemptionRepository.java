@@ -2,6 +2,7 @@ package com.aptos.ledger.infrastructure.persistence;
 
 import com.aptos.ledger.application.port.GiftCardRedemptionRepository;
 import com.aptos.ledger.domain.RedemptionMode;
+import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -34,6 +35,22 @@ public class JdbcGiftCardRedemptionRepository implements GiftCardRedemptionRepos
                         Outcome.valueOf(rs.getString("outcome")), rs.getLong("applied_minor"),
                         rs.getLong("shortfall_minor"), rs.getString("reason"), rs.getString("flag"),
                         Jdbc.instant(rs, "occurred_at")), cardId);
+    }
+
+    @Override
+    public List<RedemptionRow> findByEventIds(Collection<UUID> eventIds) {
+        if (eventIds.isEmpty()) {
+            return List.of();
+        }
+        return jdbc.query(con -> {
+            var ps = con.prepareStatement("SELECT * FROM gift_card_redemptions WHERE event_id = ANY (?)");
+            ps.setArray(1, con.createArrayOf("uuid", eventIds.toArray()));
+            return ps;
+        }, (rs, i) -> new RedemptionRow(rs.getObject("event_id", UUID.class), rs.getString("card_id"),
+                rs.getString("store_id"), rs.getLong("amount_minor"), RedemptionMode.valueOf(rs.getString("mode")),
+                Outcome.valueOf(rs.getString("outcome")), rs.getLong("applied_minor"),
+                rs.getLong("shortfall_minor"), rs.getString("reason"), rs.getString("flag"),
+                Jdbc.instant(rs, "occurred_at")));
     }
 
     @Override

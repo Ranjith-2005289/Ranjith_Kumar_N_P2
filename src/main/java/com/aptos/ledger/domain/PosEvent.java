@@ -80,10 +80,22 @@ public sealed interface PosEvent {
         }
     }
 
-    record GiftCardLoadEvent(String cardId, long amountMinor) implements PosEvent {
+    /**
+     * {@code overspendLimitMinor} (optional) sets this card's hard offline overspend limit; when absent the
+     * configured {@code ledger.gift-card.default-overspend-limit-minor} applies.
+     */
+    record GiftCardLoadEvent(String cardId, long amountMinor, Long overspendLimitMinor) implements PosEvent {
         public GiftCardLoadEvent {
             requireText(cardId, "cardId");
             requirePositive(amountMinor, "amountMinor");
+            if (overspendLimitMinor != null && (overspendLimitMinor < 0 || overspendLimitMinor > MAX_AMOUNT_MINOR)) {
+                throw new IllegalArgumentException(
+                        "overspendLimitMinor must be between 0 and " + MAX_AMOUNT_MINOR + ", was " + overspendLimitMinor);
+            }
+        }
+
+        public GiftCardLoadEvent(String cardId, long amountMinor) {
+            this(cardId, amountMinor, null);
         }
     }
 

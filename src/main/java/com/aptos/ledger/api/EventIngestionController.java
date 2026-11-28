@@ -41,6 +41,7 @@ public class EventIngestionController {
                     e.seq(), e.occurredAt(), e.payload()));
         }
         BatchResult r = ingestion.ingest(envelopes);
-        return new BatchResponse(request.batchId(), r.applied(), r.duplicates(), r.parked(), instance.instanceId());
+        return new BatchResponse(request.batchId(), r.applied(), r.duplicates(), r.parked(), instance.instanceId(),
+                r.redemptionOutcomes().isEmpty() ? null : r.redemptionOutcomes());
     }
 }

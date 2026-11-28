@@ -2,6 +2,7 @@ package com.aptos.ledger.application.port;
 
 import com.aptos.ledger.domain.RedemptionMode;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
 
@@ -16,6 +17,8 @@ public interface GiftCardRedemptionRepository {
     void insert(RedemptionRow row);
 
     List<RedemptionRow> findByCard(String cardId);
+
+    List<RedemptionRow> findByEventIds(Collection<UUID> eventIds);
 
     List<RedemptionRow> findByFlag(String flag);
 }

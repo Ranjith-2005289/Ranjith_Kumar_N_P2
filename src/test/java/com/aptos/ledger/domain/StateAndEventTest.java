@@ -59,4 +59,19 @@ class StateAndEventTest {
         assertThatThrownBy(() -> new PosEvent.LoyaltyEarnEvent("U1", PosEvent.MAX_AMOUNT_MINOR + 1))
                 .isInstanceOf(IllegalArgumentException.class);
     }
+
+    @Test
+    void giftCardLoadCarriesAnOptionalOverspendLimitThroughJson() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        PosEvent plain = mapper.readValue("{\"type\":\"GIFT_CARD_LOAD\",\"cardId\":\"C1\",\"amountMinor\":500}", PosEvent.class);
+        PosEvent limited = mapper.readValue(
+                "{\"type\":\"GIFT_CARD_LOAD\",\"cardId\":\"C1\",\"amountMinor\":500,\"overspendLimitMinor\":0}", PosEvent.class);
+
+        assertThat(plain).isEqualTo(new PosEvent.GiftCardLoadEvent("C1", 500));
+        assertThat(limited).isEqualTo(new PosEvent.GiftCardLoadEvent("C1", 500, 0L));
+        assertThat(mapper.readValue(mapper.writeValueAsString(limited), PosEvent.class)).isEqualTo(limited);
+        assertThatThrownBy(() -> new PosEvent.GiftCardLoadEvent("C1", 500, -1L)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new PosEvent.GiftCardLoadEvent("C1", 500, PosEvent.MAX_AMOUNT_MINOR + 1))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 }

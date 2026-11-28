@@ -3,9 +3,11 @@ package com.aptos.ledger.infrastructure.persistence;
 import com.aptos.ledger.application.port.GiftCardRepository;
 import com.aptos.ledger.domain.GiftCard;
 import com.aptos.ledger.domain.GiftCardStatus;
+import com.aptos.ledger.domain.PosEvent;
 import java.sql.Array;
 import java.util.Collection;
 import java.util.Optional;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
@@ -19,15 +21,24 @@ public class JdbcGiftCardRepository implements GiftCardRepository {
             rs.getLong("overspend_limit_minor"));
 
     private final JdbcTemplate jdbc;
+    private final long defaultOverspendLimitMinor;
 
-    public JdbcGiftCardRepository(JdbcTemplate jdbc) {
+    public JdbcGiftCardRepository(JdbcTemplate jdbc,
+                                  @Value("${ledger.gift-card.default-overspend-limit-minor:2500}") long defaultOverspendLimitMinor) {
+        if (defaultOverspendLimitMinor < 0 || defaultOverspendLimitMinor > PosEvent.MAX_AMOUNT_MINOR) {
+            throw new IllegalArgumentException("ledger.gift-card.default-overspend-limit-minor must be between 0 and "
+                    + PosEvent.MAX_AMOUNT_MINOR + ", was " + defaultOverspendLimitMinor);
+        }
         this.jdbc = jdbc;
+        this.defaultOverspendLimitMinor = defaultOverspendLimitMinor;
     }
 
     @Override
     public void ensureExists(String cardId) {
-        jdbc.update("INSERT INTO gift_cards (card_id, balance_minor) VALUES (?, 0) ON CONFLICT (card_id) DO NOTHING",
-                cardId);
+        jdbc.update("""
+                INSERT INTO gift_cards (card_id, balance_minor, overspend_limit_minor) VALUES (?, 0, ?)
+                ON CONFLICT (card_id) DO NOTHING
+                """, cardId, defaultOverspendLimitMinor);
     }
 
     @Override
@@ -57,9 +68,10 @@ public class JdbcGiftCardRepository implements GiftCardRepository {
     @Override
     public void save(GiftCard c) {
         jdbc.update("""
-                UPDATE gift_cards SET balance_minor = ?, offline_spent_minor = ?, status = ?, version = version + 1
+                UPDATE gift_cards SET balance_minor = ?, offline_spent_minor = ?, status = ?, overspend_limit_minor = ?,
+                    version = version + 1
                 WHERE card_id = ?
-                """, c.balanceMinor(), c.offlineSpentMinor(), c.status().name(), c.cardId());
+                """, c.balanceMinor(), c.offlineSpentMinor(), c.status().name(), c.overspendLimitMinor(), c.cardId());
     }
 
     @Override

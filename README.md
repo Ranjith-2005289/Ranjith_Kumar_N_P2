@@ -59,7 +59,7 @@ That day is in the past, so within ~30 s the built-in **automatic 02:00 close** 
 
 Keep the stack running for steps 2-3; the tear-down command is at the end of step 3.
 
-### 2. Run the tests (101)
+### 2. Run the tests (112)
 
 ```bash
 mvn clean test        # needs Docker running: integration tests start PostgreSQL 16 via Testcontainers (~1-2 min)
@@ -67,10 +67,12 @@ mvn clean test        # needs Docker running: integration tests start PostgreSQL
 
 | Suite | Tests |
 |---|---|
-| Domain unit tests (`Money`, `BusinessDayResolver`, `GiftCard` incl. lease/escrow math, `LoyaltyPNCounter`, state/events) | 34 |
+| Domain unit tests (`Money`, `BusinessDayResolver`, `GiftCard` incl. lease/escrow math, `LoyaltyPNCounter`, state/events) | 35 |
 | Assessment page-6 worked examples, verbatim (`e-101` ×3, `v-7`/`s-40`, `r-9`/`s-55`, Monday close + `+450`, $30 card offline and online, `500-300-300`, totals-table SHA-256) | 8 |
 | Worked examples against real PostgreSQL + Flyway (duplicates ×3, void/orphan return before sale, post-close sale, offline + concurrent online double-spend, loyalty orders, rebuild hashes, append-only trigger) | 13 |
 | Gift-card leases: pool arithmetic, 5 offline stores never overspend more than the limit, flagged over-lease spend, legacy terminals, online cannot spend escrowed funds, idempotent + concurrent grants, rebuild, HTTP API | 17 |
+| Configurable overspend limit (config default changes the enforced cap, per-card override on load, rebuild): no SQL involved | 5 |
+| Immediate redemption outcomes in the batch response (concurrent $20 race, ordering, replay, validation) | 5 |
 | Automatic 02:00 close: boundary, idempotency, `DAY_CLOSE_REPORT`, late event after auto-close, stale-backlog drain | 6 |
 | Keyset-paged rebuild: disjoint ascending pages, same hash for every page size, snapshot + tail | 5 |
 | REST API (MockMvc on real PostgreSQL: status codes, validation, `X-Served-By`, end-to-end flows) | 12 |
@@ -139,7 +141,7 @@ Base URL `http://localhost:8080`. Errors are RFC 7807 problem details: **400** v
 
 | Method & path | Purpose |
 |---|---|
-| `POST /api/v1/events/batch` | Ingest `{batchId, events:[{eventId, storeId, terminalId, seq, occurredAt, payload}]}` (≤ 1000). Payload `type`: `SALE`, `VOID`, `RETURN`, `GIFT_CARD_LOAD`, `GIFT_CARD_REDEEM` (`mode` ONLINE/OFFLINE), `LOYALTY_EARN`, `LOYALTY_BURN`. Returns `{batchId, acceptedCount, duplicateCount, parkedCount, instanceId}` |
+| `POST /api/v1/events/batch` | Ingest `{batchId, events:[{eventId, storeId, terminalId, seq, occurredAt, payload}]}` (≤ 1000). Payload `type`: `SALE`, `VOID`, `RETURN`, `GIFT_CARD_LOAD`, `GIFT_CARD_REDEEM` (`mode` ONLINE/OFFLINE), `LOYALTY_EARN`, `LOYALTY_BURN`. Returns `{batchId, acceptedCount, duplicateCount, parkedCount, instanceId}` plus, only when the batch contains `GIFT_CARD_REDEEM` events, `redemptionOutcomes: [{eventId, cardId, outcome: APPLIED\|DECLINED, reason?, flag?, shortfallMinor, balanceMinor}]` in batch order: the till's immediate answer (e.g. `DECLINED` / `INSUFFICIENT_FUNDS`). A replayed event returns its original outcome; `balanceMinor` is the card balance when the batch committed. `GIFT_CARD_LOAD` accepts an optional `overspendLimitMinor` |
 | `GET /api/v1/stores/{storeId}/days/{businessDay}` | Status, `totalMinor`, `closeHash`, adjustments applied *to* the day and originating *from* it |
 | `GET /api/v1/stores/{storeId}/totals` | All business days and the net total |
 | `GET /api/v1/transactions/{txnId}` | Transaction status plus its event history |
@@ -156,11 +158,11 @@ Business day = event time − 2 h (store time zone via `ledger.store-zone`, defa
 
 **Automatic close.** Every `ledger.auto-close.interval-ms` (30 s) each replica closes all `OPEN` store-days older than the current business day through the same idempotent close path and logs one `DAY_CLOSE_REPORT` line per day; both replicas running it, or a manual close, is harmless. Closing a day opens the next one, so a store that was idle for N days is walked forward N days in a single run.
 
-**Gift-card leases (the hard overspend cap).** A card's pool is `balance + overspend_limit` (`overspend_limit_minor`, default 2500). A store requests a lease while online; the ledger grants `min(requested, pool − unspent leases)` under the card's row lock. An offline terminal spends only inside its lease, so the card can never go below `−overspend_limit`, whatever the number of offline stores: with a $30 card, stores X and Y each get $25 and a third store gets $5. The worked example ($25 at each of two stores) ends at −$20, within the $25 limit. Online redemption stays exact and may not spend leased-but-unspent funds (declined with reason `FUNDS_LEASED_TO_OFFLINE_STORES`). A redemption that exceeds its lease, or that comes from a legacy terminal with no lease once the pool is exhausted, is still accepted (the goods already left) and flagged `CAP_EXCEEDED_OFFLINE`. Lease grants are events in the log, so rebuilds reproduce them.
+**Gift-card leases (the hard overspend cap).** A card's pool is `balance + overspend_limit` (`overspend_limit_minor`: the configured default `GIFT_CARD_OVERSPEND_LIMIT_MINOR`, 2500 unless changed; a `GIFT_CARD_LOAD` may carry its own `overspendLimitMinor`, honoured only until the first lease is granted). A store requests a lease while online; the ledger grants `min(requested, pool − unspent leases)` under the card's row lock. An offline terminal spends only inside its lease, so the card can never go below `−overspend_limit`, whatever the number of offline stores: with a $30 card, stores X and Y each get $25 and a third store gets $5. The worked example ($25 at each of two stores) ends at −$20, within the $25 limit. Online redemption stays exact and may not spend leased-but-unspent funds (declined with reason `FUNDS_LEASED_TO_OFFLINE_STORES`). A redemption that exceeds its lease, or that comes from a legacy terminal with no lease once the pool is exhausted, is still accepted (the goods already left) and flagged `CAP_EXCEEDED_OFFLINE`. Lease grants are events in the log, so rebuilds reproduce them.
 
 ## Configuration
 
-`INSTANCE_ID` (shown in `X-Served-By`), `SPRING_DATASOURCE_URL|USERNAME|PASSWORD`, `ledger.store-zone`, `LEDGER_AUTO_CLOSE_ENABLED` (default `true`) and `LEDGER_AUTO_CLOSE_INTERVAL_MS` (default 30000), `ledger.rebuild.page-size` (default 5000 events per page), `POSTGRES_PORT` (host port for Postgres, default 5432). Schema is owned by Flyway (`V1__init_schema.sql`, `V2__gift_card_leases.sql`); Hibernate is `ddl-auto: validate`.
+`INSTANCE_ID` (shown in `X-Served-By`), `SPRING_DATASOURCE_URL|USERNAME|PASSWORD`, `ledger.store-zone`, `GIFT_CARD_OVERSPEND_LIMIT_MINOR` (`ledger.gift-card.default-overspend-limit-minor`, default 2500: the hard overspend limit given to every new card), `LEDGER_AUTO_CLOSE_ENABLED` (default `true`) and `LEDGER_AUTO_CLOSE_INTERVAL_MS` (default 30000), `ledger.rebuild.page-size` (default 5000 events per page), `POSTGRES_PORT` (host port for Postgres, default 5432). Schema is owned by Flyway (`V1__init_schema.sql`, `V2__gift_card_leases.sql`); Hibernate is `ddl-auto: validate`.
 
 ## Known limits and trade-offs
 
@@ -190,6 +192,6 @@ Business day = event time − 2 h (store time zone via `ledger.store-zone`, defa
 DESIGN.md · README.md · docker-compose.yml · Dockerfile · nginx.conf · pom.xml
 src/main/java/com/aptos/ledger/{domain, application/{port,handler,service}, infrastructure/persistence, api, config}
 src/main/resources/{application.yml, db/migration/V1__init_schema.sql}
-src/test/java/com/aptos/ledger/{domain, integration, api}      # 101 tests
+src/test/java/com/aptos/ledger/{domain, integration, api}      # 112 tests
 harness/                                                      # standalone 100k-event chaos + invariant harness
 ```
