@@ -58,8 +58,16 @@ public class JdbcEventStoreRepository implements EventStoreRepository {
     }
 
     @Override
-    public List<EventEnvelope<? extends PosEvent>> fetchAllOrderedByGlobalPos(long afterGlobalPos) {
-        return jdbc.query(BASE_SELECT + " WHERE global_pos > ? ORDER BY global_pos ASC", this::mapRow, afterGlobalPos);
+    public EventPage fetchPage(long afterGlobalPos, int limit) {
+        long[] last = {afterGlobalPos};
+        List<EventEnvelope<? extends PosEvent>> events = jdbc.query(
+                BASE_SELECT.replace("SELECT ", "SELECT global_pos, ")
+                        + " WHERE global_pos > ? ORDER BY global_pos ASC LIMIT ?",
+                (rs, i) -> {
+                    last[0] = rs.getLong("global_pos");
+                    return mapRow(rs, i);
+                }, afterGlobalPos, limit);
+        return new EventPage(events, last[0]);
     }
 
     @Override

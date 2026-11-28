@@ -33,6 +33,10 @@ public class EventIngestionController {
                 throw new InvalidRequestException(
                         "DAY_CLOSE is an internal control event; use POST /api/v1/stores/{storeId}/days/{day}/close");
             }
+            if (e.payload() instanceof PosEvent.GiftCardLeaseEvent) {
+                throw new InvalidRequestException(
+                        "GIFT_CARD_LEASE is an internal control event; use POST /api/v1/gift-cards/{cardId}/leases");
+            }
             envelopes.add(new EventEnvelope<>(e.eventId(), request.batchId(), e.storeId(), e.terminalId(),
                     e.seq(), e.occurredAt(), e.payload()));
         }

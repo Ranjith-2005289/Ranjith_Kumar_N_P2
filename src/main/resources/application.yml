@@ -37,3 +37,6 @@ management:
 ledger:
   instance-id: ${INSTANCE_ID:local}
   store-zone: UTC
+  auto-close:
+    enabled: ${LEDGER_AUTO_CLOSE_ENABLED:true}      # close OPEN days older than the current business day
+    interval-ms: ${LEDGER_AUTO_CLOSE_INTERVAL_MS:30000}

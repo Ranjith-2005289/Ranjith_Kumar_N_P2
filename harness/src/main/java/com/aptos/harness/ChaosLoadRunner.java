@@ -35,6 +35,8 @@ final class ChaosLoadRunner {
         final ConcurrentLinkedQueue<String> lostBatchErrors = new ConcurrentLinkedQueue<>();
         final Map<String, CloseRecord> closes = new ConcurrentHashMap<>();
         final LongAdder closeFailures = new LongAdder();
+        final LongAdder leasesRequested = new LongAdder();
+        final ConcurrentLinkedQueue<String> leaseMismatches = new ConcurrentLinkedQueue<>();
         final LongAdder readsIssued = new LongAdder();
         final LongAdder readsCompleted = new LongAdder();
         final LongAdder readsOk = new LongAdder();
@@ -81,7 +83,7 @@ final class ChaosLoadRunner {
         permits = new Semaphore(cfg.workers() * 2);
 
         // business days whose 02:00 close happens mid-run (store days Mar 9 and Mar 10; Mar 11 stays open)
-        List<LocalDate> closeDays = List.of(LocalDate.of(2026, 3, 9), LocalDate.of(2026, 3, 10));
+        List<LocalDate> closeDays = List.of(LocalDate.of(2099, 3, 9), LocalDate.of(2099, 3, 10));
         boolean[] closed = new boolean[closeDays.size()];
 
         ScheduledExecutorService ticker = Executors.newSingleThreadScheduledExecutor();
@@ -101,8 +103,17 @@ final class ChaosLoadRunner {
         int nextProgress = 10;
         boolean killed = false;
         boolean snapshotTaken = false;
+        boolean leasesGranted = false;
         for (int i = 0; i < n; i++) {
             Batch b = schedule.get(i);
+
+            // Stores lease card balance from the ledger while still online, i.e. after the cards were loaded and
+            // before any offline redemption or online race reaches the server.
+            if (!leasesGranted && ("GC-RACE".equals(b.label()) || "GC-DUP".equals(b.label()))) {
+                leasesGranted = true;
+                awaitIdle();
+                requestLeases();
+            }
 
             // 02:00 close of a business day, while earlier/late batches are still in flight on other threads
             for (int d = 0; d < closeDays.size(); d++) {
@@ -173,6 +184,23 @@ final class ChaosLoadRunner {
         }
     }
 
+    /** Sequential, in the plan's order, so the ledger's answers are comparable to the harness' own arithmetic. */
+    private void requestLeases() {
+        log("stores request " + workload.leasePlans().size() + " gift-card balance leases before going offline");
+        for (LeasePlan p : workload.leasePlans()) {
+            String body = api.mapper.createObjectNode().put("storeId", p.storeId())
+                    .put("requestedMinor", p.requestedMinor()).put("requestId", p.requestId().toString()).toString();
+            HttpApi.Resp r = api.postWithRetry("/api/v1/gift-cards/" + p.cardId() + "/leases", body,
+                    Duration.ofSeconds(60), 30);
+            res.leasesRequested.increment();
+            long granted = r.ok() ? r.body().path("leaseGrantedMinor").asLong(-1) : -1;
+            if (granted != p.expectedGrantedMinor()) {
+                res.leaseMismatches.add(p.cardId() + "/" + p.storeId() + " granted " + granted + " expected "
+                        + p.expectedGrantedMinor() + (r.ok() ? "" : " (HTTP " + r.status() + ")"));
+            }
+        }
+    }
+
     private void closeDay(LocalDate day) {
         log("closing business day " + day + " for " + workload.stores().size() + " stores (late events still in flight)");
         for (String store : workload.stores()) {
@@ -225,14 +253,14 @@ final class ChaosLoadRunner {
             path = "/api/v1/stores/" + workload.probeStore() + "/totals";
             probeTotals = true;
         } else if (kind < 6) {
-            LocalDate d = LocalDate.of(2026, 3, 9 + r.nextInt(3));
+            LocalDate d = LocalDate.of(2099, 3, 9 + r.nextInt(3));
             path = "/api/v1/stores/" + workload.probeStore() + "/days/" + d;
             dayKey = workload.probeStore() + "|" + d;
         } else if (kind < 8) {
             path = "/api/v1/stores/" + stores.get(r.nextInt(stores.size())) + "/totals";
         } else {
             String s = stores.get(r.nextInt(stores.size()));
-            LocalDate d = LocalDate.of(2026, 3, 9 + r.nextInt(3));
+            LocalDate d = LocalDate.of(2099, 3, 9 + r.nextInt(3));
             path = "/api/v1/stores/" + s + "/days/" + d;
             dayKey = s + "|" + d;
         }

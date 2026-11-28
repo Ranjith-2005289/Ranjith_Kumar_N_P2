@@ -15,18 +15,24 @@ import java.util.function.Supplier;
 
 /**
  * Simulated POS terminals. Each terminal buffers events in a local queue (it may be offline for hours), enforces the
- * per-card offline spend cap locally BEFORE queuing an offline gift-card redemption, and later flushes its queue as
- * batches. The same terminal can therefore never approve more than the cap for one card, but several offline
- * terminals each can: that cross-store overspend is what the ledger must absorb and flag.
+ * balance lease its store obtained from the ledger BEFORE queuing an offline gift-card redemption, and later flushes
+ * its queue as batches. A terminal can therefore never approve more than its lease for one card, and the ledger never
+ * leases more than {@code balance + limit} in total, so the card's overspend can never pass the hard limit.
  */
 final class TerminalSimulator {
 
+    /** The server-side per-terminal cap (gift_cards.offline_cap_minor): one redemption above it is flagged. */
     static final long OFFLINE_CAP_MINOR = 2500;
+    /** The per-card HARD overspend limit (gift_cards.overspend_limit_minor) that leases enforce. */
+    static final long OVERSPEND_LIMIT_MINOR = 2500;
+    /** What every store asks for when it requests a lease before going offline. */
+    static final long LEASE_REQUEST_MINOR = 2500;
 
     static final class Terminal {
         final String id;
         final String storeId;
         final Map<String, Long> offlineSpentByCard = new HashMap<>();
+        final Map<String, Long> leaseByCard = new HashMap<>();
         final List<SimEvent> queue = new ArrayList<>();
         long localDeclines;
 
@@ -35,11 +41,11 @@ final class TerminalSimulator {
             this.storeId = storeId;
         }
 
-        /** @return false if the local offline cap refused the redemption (customer is told no at the till). */
+        /** @return false if the lease refused the redemption (the customer is told no at the till). */
         boolean record(SimEvent e) {
             if (e.isOfflineRedeem()) {
                 long spent = offlineSpentByCard.getOrDefault(e.cardId, 0L);
-                if (spent + e.amount > OFFLINE_CAP_MINOR) {
+                if (spent + e.amount > leaseByCard.getOrDefault(e.cardId, 0L)) {
                     localDeclines++;
                     return false;
                 }
@@ -58,6 +64,11 @@ final class TerminalSimulator {
 
     boolean record(SimEvent e) {
         return terminals.get(e.terminalId).record(e);
+    }
+
+    /** The lease this terminal's store was granted for {@code cardId} (known before it goes offline). */
+    void grantLease(String terminalId, String cardId, long grantedMinor) {
+        terminals.get(terminalId).leaseByCard.put(cardId, grantedMinor);
     }
 
     long localDeclines() {

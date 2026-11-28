@@ -168,7 +168,14 @@ final class InvariantChecker {
 
     private void checkGiftCards() {
         long cards = 0, overdrawn = 0, onlineAppliedTotal = 0, onlineDeclined = 0, offlineTotal = 0, maxOverspend = 0;
-        long violations = 0;
+        long maxLeased = 0;
+        Map<String, Long> expectedLeases = new HashMap<>();
+        Map<String, Long> expectedLeaseCount = new HashMap<>();
+        for (LeasePlan p : workload.leasePlans()) {
+            expectedLeases.put(p.cardId() + "|" + p.storeId(), p.expectedGrantedMinor());
+            expectedLeaseCount.merge(p.cardId(), 1L, Long::sum);
+        }
+        long violations = run.leaseMismatches.size();      // a lease grant that differs from the harness' arithmetic
         Set<String> expectedOverdrawn = new TreeSet<>();
         List<String> bad = new ArrayList<>();
         for (Map.Entry<String, Oracle.GiftExpect> en : oracle.gifts.entrySet()) {
@@ -209,11 +216,31 @@ final class InvariantChecker {
             maxOverspend = Math.max(maxOverspend, overspend);
             offlineTotal += g.offlineTotal;
             onlineAppliedTotal += onlineApplied;
+            // leases: what the ledger granted must equal the harness' own arithmetic, never exceed balance + limit in
+            // total, and each store may only have used what it spent offline
+            long leasedTotal = 0;
+            boolean leasesOk = true;
+            for (JsonNode l : r.body().path("leases")) {
+                long granted = l.path("grantedMinor").asLong(), used = l.path("usedMinor").asLong();
+                leasedTotal += granted;
+                Long spentHere = g.offlineByStore.getOrDefault(l.path("storeId").asText(), 0L);
+                leasesOk &= used <= granted && used == spentHere
+                        && granted == expectedLeases.getOrDefault(card + "|" + l.path("storeId").asText(), -1L);
+            }
+            leasesOk &= leasedTotal <= g.loadTotal + TerminalSimulator.OVERSPEND_LIMIT_MINOR
+                    && r.body().path("leases").size() == expectedLeaseCount.getOrDefault(card, 0L);
+            long flaggedRows = 0;
+            for (JsonNode row : r.body().path("redemptions")) {
+                if (!row.path("flag").isMissingNode() && !row.path("flag").isNull()) flaggedRows++;
+            }
+            maxLeased = Math.max(maxLeased, leasedTotal);
             boolean ok = onlineApplied <= g.loadTotal                                   // zero online overspend
                     && balance == g.loadTotal - g.offlineTotal - onlineApplied          // exact conservation
                     && offlineApplied == g.offlineTotal && offlineRows == g.offlineEvents.size()  // all offline accepted
                     && onlineRows == g.onlineEvents.size()                              // every online attempt recorded once
-                    && overspend <= (long) g.offlineTerminals.size() * TerminalSimulator.OFFLINE_CAP_MINOR
+                    && overspend <= TerminalSimulator.OVERSPEND_LIMIT_MINOR             // THE HARD LIMIT, per card
+                    && r.body().path("overspendLimitMinor").asLong() == TerminalSimulator.OVERSPEND_LIMIT_MINOR
+                    && leasesOk && flaggedRows == 0                                     // compliant terminals never trip a flag
                     && shortfall == overspend                                            // shortfalls add up to the deficit
                     && (balance < 0 ? "OVERDRAWN" : "ACTIVE").equals(status)            // 100% flagged
                     && r.body().path("overspendMinor").asLong() == overspend                // reported explicitly
@@ -241,12 +268,15 @@ final class InvariantChecker {
             }
         }
         boolean flagged = ex.ok() && reported.equals(expectedOverdrawn);
-        add("4", "Gift-card overspend bound (zero online overspend)", violations == 0 && flagged,
-                cards + " cards: " + onlineAppliedTotal + " minor redeemed online (" + onlineDeclined
-                        + " racing redemptions declined), " + offlineTotal + " offline accepted; " + overdrawn
-                        + " overdrawn, max overspend " + maxOverspend + " (limit = offline terminals x "
-                        + TerminalSimulator.OFFLINE_CAP_MINOR + "); overdrawn flagged " + reported.size() + "/"
-                        + expectedOverdrawn.size() + "; violations=" + violations + (bad.isEmpty() ? "" : " " + bad));
+        add("4", "Gift-card overspend <= hard limit (leases; zero online overspend)", violations == 0 && flagged,
+                cards + " cards, " + run.leasesRequested.sum() + " store leases granted as expected (max leased on a card "
+                        + maxLeased + " <= balance + limit); " + onlineAppliedTotal + " minor redeemed online ("
+                        + onlineDeclined + " racing redemptions declined), " + offlineTotal + " offline accepted; "
+                        + overdrawn + " overdrawn, max overspend " + maxOverspend + " <= hard limit "
+                        + TerminalSimulator.OVERSPEND_LIMIT_MINOR + "; overdrawn flagged " + reported.size() + "/"
+                        + expectedOverdrawn.size() + "; violations=" + violations
+                        + (run.leaseMismatches.isEmpty() ? "" : " lease mismatches " + run.leaseMismatches.stream().limit(3).toList())
+                        + (bad.isEmpty() ? "" : " " + bad));
     }
 
     // ------------------------------------------------------------------ the assessment's worked examples
@@ -282,18 +312,18 @@ final class InvariantChecker {
                 && eventTypes(s55).equals(List.of("RETURN", "SALE")));
 
         // 4. Day close: Monday closed at 02:00 Tuesday; Monday 21:00 sale of $4.50 arrives Tuesday 09:00
-        HttpApi.Resp mon = api.get("/api/v1/stores/" + ex + "/days/2026-03-09", t);
-        HttpApi.Resp tue = api.get("/api/v1/stores/" + ex + "/days/2026-03-10", t);
-        ChaosLoadRunner.CloseRecord closed = run.closes.get(ex + "|2026-03-09");
+        HttpApi.Resp mon = api.get("/api/v1/stores/" + ex + "/days/2099-03-09", t);
+        HttpApi.Resp tue = api.get("/api/v1/stores/" + ex + "/days/2099-03-10", t);
+        ChaosLoadRunner.CloseRecord closed = run.closes.get(ex + "|2099-03-09");
         long monTotal = 1250 + 0 + (2000 - 500);
         rec.accept("Monday closed total " + monTotal + " unchanged with same close_hash", mon.ok() && closed != null
                 && "CLOSED".equals(mon.body().path("status").asText()) && mon.body().path("totalMinor").asLong() == monTotal
                 && closed.totalMinor() == monTotal && mon.body().path("closeHash").asText().equals(closed.closeHash()));
         boolean adjMon = false, adjTue = false;
         if (mon.ok()) for (JsonNode a : mon.body().path("adjustmentsOriginatingFromThisDay"))
-            adjMon |= a.path("deltaMinor").asLong() == 450 && "2026-03-10".equals(a.path("appliedDay").asText());
+            adjMon |= a.path("deltaMinor").asLong() == 450 && "2099-03-10".equals(a.path("appliedDay").asText());
         if (tue.ok()) for (JsonNode a : tue.body().path("adjustmentsAppliedToThisDay"))
-            adjTue |= a.path("deltaMinor").asLong() == 450 && "2026-03-09".equals(a.path("originDay").asText());
+            adjTue |= a.path("deltaMinor").asLong() == 450 && "2099-03-09".equals(a.path("originDay").asText());
         rec.accept("+450 adjustment booked Tuesday, linked to Monday", adjMon && adjTue && tue.ok()
                 && tue.body().path("totalMinor").asLong() == 450);
 
@@ -303,8 +333,9 @@ final class InvariantChecker {
         boolean listed = false;
         if (exc.ok()) for (JsonNode o : exc.body().path("overdrawnGiftCards"))
             listed |= o.path("cardId").asText().equals(c.get("cardOffline")) && o.path("totalShortfallMinor").asLong() == 2000;
-        rec.accept("offline $25+$25 on $30 -> -2000 OVERDRAWN, overspend 2000 reported", off.ok()
+        rec.accept("offline $25+$25 on $30 (two $25 leases) -> -2000 OVERDRAWN, overspend 2000 <= limit 2500 reported", off.ok()
                 && off.body().path("balanceMinor").asLong() == -2000 && off.body().path("overspendMinor").asLong() == 2000
+                && off.body().path("overspendLimitMinor").asLong() == 2500 && off.body().path("leases").size() == 2
                 && "OVERDRAWN".equals(off.body().path("status").asText()) && listed
                 && off.body().path("redemptions").size() == 2);
 
@@ -435,7 +466,7 @@ final class InvariantChecker {
         e.put("storeId", store);
         e.put("terminalId", store + "-T1");
         e.put("seq", seq);
-        e.put("occurredAt", "2026-03-11T10:00:00Z");
+        e.put("occurredAt", "2099-03-11T10:00:00Z");
         e.set("payload", payload);
         return e;
     }

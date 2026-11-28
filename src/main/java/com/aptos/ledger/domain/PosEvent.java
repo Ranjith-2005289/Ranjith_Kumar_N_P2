@@ -19,7 +19,8 @@ import java.util.Objects;
         @JsonSubTypes.Type(value = PosEvent.GiftCardRedeemEvent.class, name = "GIFT_CARD_REDEEM"),
         @JsonSubTypes.Type(value = PosEvent.LoyaltyEarnEvent.class, name = "LOYALTY_EARN"),
         @JsonSubTypes.Type(value = PosEvent.LoyaltyBurnEvent.class, name = "LOYALTY_BURN"),
-        @JsonSubTypes.Type(value = PosEvent.DayCloseEvent.class, name = "DAY_CLOSE")
+        @JsonSubTypes.Type(value = PosEvent.DayCloseEvent.class, name = "DAY_CLOSE"),
+        @JsonSubTypes.Type(value = PosEvent.GiftCardLeaseEvent.class, name = "GIFT_CARD_LEASE")
 })
 public sealed interface PosEvent {
 
@@ -34,6 +35,7 @@ public sealed interface PosEvent {
             case LoyaltyEarnEvent e -> "LOYALTY_EARN";
             case LoyaltyBurnEvent e -> "LOYALTY_BURN";
             case DayCloseEvent e -> "DAY_CLOSE";
+            case GiftCardLeaseEvent e -> "GIFT_CARD_LEASE";
         };
     }
 
@@ -44,6 +46,17 @@ public sealed interface PosEvent {
     record DayCloseEvent(LocalDate businessDay) implements PosEvent {
         public DayCloseEvent {
             Objects.requireNonNull(businessDay, "businessDay");
+        }
+    }
+
+    /**
+     * Internal control event: a store asks the ledger for an offline balance lease on a card (the store comes from
+     * the envelope). Logged so a rebuild replays every grant in order; the grant itself is computed by the handler.
+     */
+    record GiftCardLeaseEvent(String cardId, long requestedMinor) implements PosEvent {
+        public GiftCardLeaseEvent {
+            requireText(cardId, "cardId");
+            requirePositive(requestedMinor, "requestedMinor");
         }
     }
 

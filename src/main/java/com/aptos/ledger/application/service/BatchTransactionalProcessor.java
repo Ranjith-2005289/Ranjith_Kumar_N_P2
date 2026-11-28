@@ -7,6 +7,7 @@ import com.aptos.ledger.application.port.LedgerLockRepository;
 import com.aptos.ledger.application.port.ParkedReturnRepository;
 import com.aptos.ledger.domain.EventEnvelope;
 import com.aptos.ledger.domain.PosEvent;
+import com.aptos.ledger.domain.PosEvent.GiftCardLeaseEvent;
 import com.aptos.ledger.domain.PosEvent.GiftCardLoadEvent;
 import com.aptos.ledger.domain.PosEvent.GiftCardRedeemEvent;
 import com.aptos.ledger.domain.PosEvent.ReturnEvent;
@@ -51,6 +52,7 @@ public class BatchTransactionalProcessor {
             switch (env.payload()) {
                 case GiftCardLoadEvent e -> cardIds.add(e.cardId());
                 case GiftCardRedeemEvent e -> cardIds.add(e.cardId());
+                case GiftCardLeaseEvent e -> cardIds.add(e.cardId());
                 default -> { }
             }
         }

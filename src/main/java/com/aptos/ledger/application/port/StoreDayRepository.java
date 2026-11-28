@@ -28,4 +28,7 @@ public interface StoreDayRepository {
     void close(String storeId, LocalDate businessDay, Instant closedAt, String closeHash);
 
     List<StoreDayRow> findByStore(String storeId);
+
+    /** OPEN days strictly before {@code day} (oldest first, at most {@code limit}): candidates for the automatic close. */
+    List<StoreDayRow> findOpenBefore(LocalDate day, int limit);
 }

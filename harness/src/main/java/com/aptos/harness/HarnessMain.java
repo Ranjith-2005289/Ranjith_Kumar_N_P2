@@ -4,7 +4,6 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
-import java.util.concurrent.atomic.LongAdder;
 
 /** Entry point: generate -> simulate terminals -> load/chaos run -> oracle + invariants -> report -> exit code. */
 public final class HarnessMain {

@@ -15,7 +15,8 @@ public class JdbcGiftCardRepository implements GiftCardRepository {
 
     private static final RowMapper<GiftCard> MAPPER = (rs, i) -> new GiftCard(
             rs.getString("card_id"), rs.getLong("balance_minor"), rs.getLong("offline_cap_minor"),
-            rs.getLong("offline_spent_minor"), GiftCardStatus.valueOf(rs.getString("status")));
+            rs.getLong("offline_spent_minor"), GiftCardStatus.valueOf(rs.getString("status")),
+            rs.getLong("overspend_limit_minor"));
 
     private final JdbcTemplate jdbc;
 

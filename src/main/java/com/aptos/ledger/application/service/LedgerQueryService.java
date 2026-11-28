@@ -3,6 +3,7 @@ package com.aptos.ledger.application.service;
 import com.aptos.ledger.application.port.DayAdjustmentRepository;
 import com.aptos.ledger.application.port.DayAdjustmentRepository.DayAdjustment;
 import com.aptos.ledger.application.port.EventStoreRepository;
+import com.aptos.ledger.application.port.GiftCardLeaseRepository;
 import com.aptos.ledger.application.port.GiftCardRedemptionRepository;
 import com.aptos.ledger.application.port.GiftCardRedemptionRepository.RedemptionRow;
 import com.aptos.ledger.application.port.GiftCardRepository;
@@ -14,6 +15,7 @@ import com.aptos.ledger.application.port.StoreDayRepository.StoreDayRow;
 import com.aptos.ledger.application.port.TransactionRepository;
 import com.aptos.ledger.application.port.TransactionRepository.TxnRow;
 import com.aptos.ledger.domain.GiftCard;
+import com.aptos.ledger.domain.GiftCardLease;
 import com.aptos.ledger.domain.GiftCardStatus;
 import com.aptos.ledger.domain.LoyaltyPNCounter;
 import com.aptos.ledger.domain.LoyaltyPolicyStatus;
@@ -47,7 +49,7 @@ public class LedgerQueryService {
     /** {@code overspendMinor}: how far the card is overdrawn (0 if not): the figure to report after offline stores sync. */
     public record GiftCardView(String cardId, long balanceMinor, long overspendMinor, GiftCardStatus status,
                                long offlineCapMinor, long offlineSpentMinor, long totalShortfallMinor,
-                               List<RedemptionRow> redemptions) {}
+                               List<RedemptionRow> redemptions, long overspendLimitMinor, List<GiftCardLease> leases) {}
 
     public record LoyaltyView(String customerId, long pTotal, long nTotal, long netBalance,
                               LoyaltyPolicyStatus policyStatus) {}
@@ -63,19 +65,22 @@ public class LedgerQueryService {
     private final EventStoreRepository eventStore;
     private final GiftCardRepository giftCards;
     private final GiftCardRedemptionRepository redemptions;
+    private final GiftCardLeaseRepository leaseRepo;
     private final LoyaltyRepository loyalty;
     private final ParkedReturnRepository parked;
 
     public LedgerQueryService(StoreDayRepository storeDays, DayAdjustmentRepository adjustments,
                               TransactionRepository transactions, EventStoreRepository eventStore,
                               GiftCardRepository giftCards, GiftCardRedemptionRepository redemptions,
-                              LoyaltyRepository loyalty, ParkedReturnRepository parked) {
+                              GiftCardLeaseRepository leaseRepo, LoyaltyRepository loyalty,
+                              ParkedReturnRepository parked) {
         this.storeDays = storeDays;
         this.adjustments = adjustments;
         this.transactions = transactions;
         this.eventStore = eventStore;
         this.giftCards = giftCards;
         this.redemptions = redemptions;
+        this.leaseRepo = leaseRepo;
         this.loyalty = loyalty;
         this.parked = parked;
     }
@@ -106,7 +111,8 @@ public class LedgerQueryService {
         GiftCard card = giftCards.findById(cardId).orElseThrow(() -> new NotFoundException("Gift card", cardId));
         List<RedemptionRow> rows = redemptions.findByCard(cardId);
         return new GiftCardView(card.cardId(), card.balanceMinor(), card.overspendMinor(), card.status(), card.offlineCapMinor(),
-                card.offlineSpentMinor(), rows.stream().mapToLong(RedemptionRow::shortfallMinor).sum(), rows);
+                card.offlineSpentMinor(), rows.stream().mapToLong(RedemptionRow::shortfallMinor).sum(), rows,
+                card.overspendLimitMinor(), leaseRepo.findByCard(cardId));
     }
 
     public LoyaltyView loyalty(String customerId) {

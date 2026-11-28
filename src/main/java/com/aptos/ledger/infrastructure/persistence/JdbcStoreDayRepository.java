@@ -4,6 +4,7 @@ import com.aptos.ledger.application.port.StoreDayRepository;
 import com.aptos.ledger.domain.StoreDayStatus;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.List;
 import java.util.Optional;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
@@ -85,7 +86,15 @@ public class JdbcStoreDayRepository implements StoreDayRepository {
     }
 
     @Override
-    public java.util.List<StoreDayRow> findByStore(String storeId) {
+    public List<StoreDayRow> findByStore(String storeId) {
         return jdbc.query("SELECT * FROM store_days WHERE store_id = ? ORDER BY business_day", MAPPER, storeId);
+    }
+
+    @Override
+    public List<StoreDayRow> findOpenBefore(LocalDate day, int limit) {
+        return jdbc.query("""
+                SELECT * FROM store_days WHERE status = 'OPEN' AND business_day < ?
+                ORDER BY business_day, store_id LIMIT ?
+                """, MAPPER, day, limit);
     }
 }

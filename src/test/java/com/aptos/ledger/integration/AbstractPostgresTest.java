@@ -7,7 +7,7 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.PostgreSQLContainer;
 
 /** Singleton PostgreSQL 16 container shared by every integration test class (and Spring context). */
-@SpringBootTest
+@SpringBootTest(properties = "ledger.auto-close.enabled=false")
 public abstract class AbstractPostgresTest {
 
     static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16");

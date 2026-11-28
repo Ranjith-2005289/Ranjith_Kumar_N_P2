@@ -2,6 +2,7 @@ package com.aptos.ledger.application.service;
 
 import com.aptos.ledger.application.handler.EventHandlerRegistry;
 import com.aptos.ledger.application.port.EventStoreRepository;
+import com.aptos.ledger.application.port.EventStoreRepository.EventPage;
 import com.aptos.ledger.application.port.LedgerLockRepository;
 import com.aptos.ledger.application.port.ProjectionStateRepository;
 import com.aptos.ledger.application.port.SnapshotRepository;
@@ -9,9 +10,9 @@ import com.aptos.ledger.application.port.SnapshotRepository.Snapshot;
 import com.aptos.ledger.domain.EventEnvelope;
 import com.aptos.ledger.domain.PosEvent;
 import java.time.Instant;
-import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -29,10 +30,16 @@ public class RebuildService {
     private final ProjectionStateRepository projections;
     private final SnapshotRepository snapshots;
     private final LedgerLockRepository ledgerLock;
+    private final int pageSize;
 
     public RebuildService(EventStoreRepository eventStore, EventHandlerRegistry registry,
                           ProjectionStateRepository projections, SnapshotRepository snapshots,
-                          LedgerLockRepository ledgerLock) {
+                          LedgerLockRepository ledgerLock,
+                          @Value("${ledger.rebuild.page-size:5000}") int pageSize) {
+        if (pageSize < 1) {
+            throw new IllegalArgumentException("ledger.rebuild.page-size must be >= 1");
+        }
+        this.pageSize = pageSize;
         this.eventStore = eventStore;
         this.registry = registry;
         this.projections = projections;
@@ -63,12 +70,20 @@ public class RebuildService {
                 after = latest.get().asOfGlobalPos();
             }
         }
-        List<EventEnvelope<? extends PosEvent>> events = eventStore.fetchAllOrderedByGlobalPos(after);
-        for (EventEnvelope<? extends PosEvent> env : events) {
-            registry.dispatch(env);
-        }
+        // Keyset-paged replay: only one page of events is ever in memory, however long the log is.
+        long replayed = 0;
+        long cursor = after;
+        EventPage page;
+        do {
+            page = eventStore.fetchPage(cursor, pageSize);
+            for (EventEnvelope<? extends PosEvent> env : page.events()) {
+                registry.dispatch(env);
+            }
+            replayed += page.events().size();
+            cursor = page.lastGlobalPos();
+        } while (page.events().size() == pageSize);
         String afterHash = computeHash();
-        return new RebuildResult(before, afterHash, before.equals(afterHash), events.size());
+        return new RebuildResult(before, afterHash, before.equals(afterHash), replayed);
     }
 
     private String computeHash() {

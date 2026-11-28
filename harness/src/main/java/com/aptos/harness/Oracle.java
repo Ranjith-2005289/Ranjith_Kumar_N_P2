@@ -34,6 +34,7 @@ final class Oracle {
         long offlineTotal;
         final Set<UUID> offlineEvents = new HashSet<>();
         final Set<String> offlineTerminals = new HashSet<>();
+        final Map<String, Long> offlineByStore = new HashMap<>();
         final Set<UUID> onlineEvents = new HashSet<>();
     }
 
@@ -73,6 +74,7 @@ final class Oracle {
                         g.offlineTotal += e.amount;
                         g.offlineEvents.add(e.eventId);
                         g.offlineTerminals.add(e.terminalId);
+                        g.offlineByStore.merge(e.storeId, e.amount, Long::sum);
                     } else {
                         g.onlineEvents.add(e.eventId);
                     }

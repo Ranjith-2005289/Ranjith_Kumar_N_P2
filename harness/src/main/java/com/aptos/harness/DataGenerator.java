@@ -17,9 +17,9 @@ import java.util.UUID;
  */
 final class DataGenerator {
 
-    static final Instant WINDOW_START = Instant.parse("2026-03-09T12:00:00Z");
+    static final Instant WINDOW_START = Instant.parse("2099-03-09T12:00:00Z");
     static final Instant WINDOW_END = WINDOW_START.plus(Duration.ofHours(48));
-    static final Instant STRESS_TIME = Instant.parse("2026-03-10T12:00:00Z");
+    static final Instant STRESS_TIME = Instant.parse("2099-03-10T12:00:00Z");
     static final int STORES = 8;
     static final int TERMINALS_PER_STORE = 5;
     static final int OUTAGES = 20;
@@ -89,24 +89,29 @@ final class DataGenerator {
 
         // ---- gift-card double-spend scenario (cap enforced locally by terminals)
         List<SimEvent> giftEvents = new ArrayList<>();
+        List<LeasePlan> leasePlans = new ArrayList<>();
         for (int c = 0; c < cards; c++) {
             String card = cfg.runId() + "-GC" + c;
             long load = new long[] {3000, 3500, 4000, 5000}[rng.nextInt(4)];
             if (c <= 1) {                                    // the PDF's two $30 cards, exactly
-                giftEvents.add(giftLoad(stores.get(c), card, 3000, Instant.parse("2026-03-10T06:00:00Z").plusSeconds(c)));
+                giftEvents.add(giftLoad(stores.get(c), card, 3000, Instant.parse("2099-03-10T06:00:00Z").plusSeconds(c)));
+                long leased = 0;
+                for (int k = 0; k < 2 && c == 0; k++) {      // stores X and Y lease $25 each out of the $30 + $25 pool
+                    leased = planLease(leasePlans, card, stores.get(k), stores.get(k) + "-T1", 3000, leased);
+                }
                 for (int k = 0; k < 2; k++) {
                     SimEvent e;
                     if (c == 0) {                            // offline: customer spends $25 at store X and $25 at store Y
                         String store = stores.get(k);
                         e = SimEvent.giftRedeem(eventId(), store, store + "-T1",
-                                Instant.parse("2026-03-10T09:00:00Z").plusSeconds(30L * k), card, 2500, "OFFLINE");
+                                Instant.parse("2099-03-10T09:00:00Z").plusSeconds(30L * k), card, 2500, "OFFLINE");
                         if (!sim.record(e)) {
                             throw new IllegalStateException("canonical offline redemption refused by the local cap");
                         }
                     } else {                                 // online: two $20 redemptions at the same time
                         String store = stores.get(2 + k);
                         e = SimEvent.giftRedeem(eventId(), store, store + "-T1",
-                                Instant.parse("2026-03-10T12:00:00Z"), card, 2000, "ONLINE");
+                                Instant.parse("2099-03-10T12:00:00Z"), card, 2000, "ONLINE");
                         sim.record(e);
                     }
                     giftEvents.add(e);
@@ -114,17 +119,19 @@ final class DataGenerator {
                 continue;
             }
             String hq = stores.get(rng.nextInt(STORES));
-            giftEvents.add(giftLoad(hq, card, load, Instant.parse("2026-03-10T06:00:00Z").plusSeconds(c)));
+            giftEvents.add(giftLoad(hq, card, load, Instant.parse("2099-03-10T06:00:00Z").plusSeconds(c)));
 
             int offlineStores = 2 + rng.nextInt(4);
             List<String> shuffled = new ArrayList<>(stores);
             Collections.shuffle(shuffled, rng);
+            long leasedTotal = 0;
             for (String store : shuffled.subList(0, offlineStores)) {
                 String term = store + "-T" + (1 + rng.nextInt(TERMINALS_PER_STORE));
+                leasedTotal = planLease(leasePlans, card, store, term, load, leasedTotal);   // lease BEFORE going offline
                 int attempts = 1 + rng.nextInt(3);
                 for (int a = 0; a < attempts; a++) {
                     long amt = 500 + 100L * rng.nextInt(21);
-                    Instant at = uniform(Instant.parse("2026-03-10T07:00:00Z"), Instant.parse("2026-03-10T11:50:00Z"));
+                    Instant at = uniform(Instant.parse("2099-03-10T07:00:00Z"), Instant.parse("2099-03-10T11:50:00Z"));
                     SimEvent e = SimEvent.giftRedeem(eventId(), store, term, at, card, amt, "OFFLINE");
                     if (sim.record(e)) {
                         giftEvents.add(e);
@@ -136,7 +143,7 @@ final class DataGenerator {
                 String store = stores.get(rng.nextInt(STORES));
                 String term = store + "-T" + (1 + rng.nextInt(TERMINALS_PER_STORE));
                 long amt = 1000 + 100L * rng.nextInt(13);
-                SimEvent e = SimEvent.giftRedeem(eventId(), store, term, Instant.parse("2026-03-10T12:00:00Z")
+                SimEvent e = SimEvent.giftRedeem(eventId(), store, term, Instant.parse("2099-03-10T12:00:00Z")
                         .plusSeconds(rng.nextInt(60)), card, amt, "ONLINE");
                 sim.record(e);
                 giftEvents.add(e);
@@ -172,8 +179,8 @@ final class DataGenerator {
 
         // ---- atomic probe groups: 20 sales x 50 minor, same business day, one batch
         List<List<SimEvent>> probeGroupList = new ArrayList<>();
-        Instant b1 = Instant.parse("2026-03-10T02:00:00Z");
-        Instant b2 = Instant.parse("2026-03-11T02:00:00Z");
+        Instant b1 = Instant.parse("2099-03-10T02:00:00Z");
+        Instant b2 = Instant.parse("2099-03-11T02:00:00Z");
         for (int g = 0; g < probeGroups; g++) {
             Instant t = uniform(WINDOW_START, WINDOW_END.minus(Duration.ofMinutes(15)));
             if (t.isBefore(b1) && t.plus(Duration.ofMinutes(10)).isAfter(b1)) t = b1;
@@ -193,18 +200,18 @@ final class DataGenerator {
         // ---- the assessment's worked examples, verbatim, in their own store (exact expectations are asserted)
         List<SimEvent> exEvents = new ArrayList<>();
         String run = cfg.runId();
-        SimEvent e101 = ex(exEvents, SimEvent.sale(eventId(), exStore, exStore + "-T1", Instant.parse("2026-03-09T12:00:00Z"),
-                run + "-EX-s101", 1250, SimEvent.Stream.BASE), "2026-03-09T12:01:00Z");             // $12.50, sent 3 times
-        ex(exEvents, SimEvent.voidOf(eventId(), exStore, exStore + "-T1", Instant.parse("2026-03-09T12:25:00Z"),
-                run + "-EX-s40"), "2026-03-09T12:26:00Z");                                          // v-7 uploaded BEFORE s-40
-        ex(exEvents, SimEvent.sale(eventId(), exStore, exStore + "-T2", Instant.parse("2026-03-09T12:20:00Z"),
-                run + "-EX-s40", 3000, SimEvent.Stream.BASE), "2026-03-09T14:00:00Z");
-        ex(exEvents, SimEvent.returnOf(eventId(), exStore, exStore + "-T1", Instant.parse("2026-03-09T10:00:00Z"),
-                run + "-EX-s55", 500), "2026-03-09T10:00:05Z");                                     // r-9 arrives at 10:00 ...
-        ex(exEvents, SimEvent.sale(eventId(), exStore, exStore + "-T2", Instant.parse("2026-03-09T09:30:00Z"),
-                run + "-EX-s55", 2000, SimEvent.Stream.BASE), "2026-03-09T11:30:00Z");              // ... s-55 at 11:30
-        ex(exEvents, SimEvent.sale(eventId(), exStore, exStore + "-T2", Instant.parse("2026-03-09T21:00:00Z"),
-                run + "-EX-late", 450, SimEvent.Stream.BASE), "2026-03-10T09:00:00Z");              // Monday 21:00 sale, Tuesday 09:00
+        SimEvent e101 = ex(exEvents, SimEvent.sale(eventId(), exStore, exStore + "-T1", Instant.parse("2099-03-09T12:00:00Z"),
+                run + "-EX-s101", 1250, SimEvent.Stream.BASE), "2099-03-09T12:01:00Z");             // $12.50, sent 3 times
+        ex(exEvents, SimEvent.voidOf(eventId(), exStore, exStore + "-T1", Instant.parse("2099-03-09T12:25:00Z"),
+                run + "-EX-s40"), "2099-03-09T12:26:00Z");                                          // v-7 uploaded BEFORE s-40
+        ex(exEvents, SimEvent.sale(eventId(), exStore, exStore + "-T2", Instant.parse("2099-03-09T12:20:00Z"),
+                run + "-EX-s40", 3000, SimEvent.Stream.BASE), "2099-03-09T14:00:00Z");
+        ex(exEvents, SimEvent.returnOf(eventId(), exStore, exStore + "-T1", Instant.parse("2099-03-09T10:00:00Z"),
+                run + "-EX-s55", 500), "2099-03-09T10:00:05Z");                                     // r-9 arrives at 10:00 ...
+        ex(exEvents, SimEvent.sale(eventId(), exStore, exStore + "-T2", Instant.parse("2099-03-09T09:30:00Z"),
+                run + "-EX-s55", 2000, SimEvent.Stream.BASE), "2099-03-09T11:30:00Z");              // ... s-55 at 11:30
+        ex(exEvents, SimEvent.sale(eventId(), exStore, exStore + "-T2", Instant.parse("2099-03-09T21:00:00Z"),
+                run + "-EX-late", 450, SimEvent.Stream.BASE), "2099-03-10T09:00:00Z");              // Monday 21:00 sale, Tuesday 09:00
 
         // ---- sales, voids, returns
         int fixedEvents = giftEvents.size() + loyaltyEvents.size() + probeGroups * PROBE_GROUP_EVENTS + exEvents.size();
@@ -295,7 +302,8 @@ final class DataGenerator {
         stats.put("outageDelayedEvents", unique.stream().filter(e -> e.outageDelayed).count());
         stats.put("giftCards", (long) cards);
         stats.put("giftCardEvents", (long) giftEvents.size());
-        stats.put("localOfflineCapDeclines", sim.localDeclines());
+        stats.put("leaseRequests", (long) leasePlans.size());
+        stats.put("localLeaseDeclines", sim.localDeclines());
         stats.put("loyaltyCustomers", (long) customers);
         stats.put("loyaltyEvents", (long) loyaltyEvents.size());
         stats.put("probeGroups", (long) probeGroups);
@@ -312,10 +320,25 @@ final class DataGenerator {
         canonical.put("cardOnline", run + "-GC1");
         canonical.put("customer", run + "-CUST0");
         return new Workload(unique, schedule, allStores, probeStore, PROBE_GROUP_EVENTS,
-                PROBE_GROUP_EVENTS * PROBE_SALE_MINOR, stats, canonical);
+                PROBE_GROUP_EVENTS * PROBE_SALE_MINOR, stats, canonical, leasePlans);
     }
 
     // ------------------------------------------------------------------------------------ helpers
+
+    /**
+     * A store asks for {@link TerminalSimulator#LEASE_REQUEST_MINOR} on a card before going offline. The harness
+     * computes the expected grant itself ({@code min(request, balance + limit - already leased)}), gives that lease to
+     * the store's terminal, and returns the card's running total of leased money.
+     */
+    private long planLease(List<LeasePlan> plans, String card, String store, String terminal, long loadMinor,
+                           long leasedSoFar) {
+        long expected = Math.max(0, Math.min(TerminalSimulator.LEASE_REQUEST_MINOR,
+                loadMinor + TerminalSimulator.OVERSPEND_LIMIT_MINOR - leasedSoFar));
+        UUID requestId = UUID.nameUUIDFromBytes(("lease|" + card + "|" + store).getBytes(StandardCharsets.UTF_8));
+        plans.add(new LeasePlan(card, store, TerminalSimulator.LEASE_REQUEST_MINOR, expected, requestId));
+        sim.grantLease(terminal, card, expected);
+        return leasedSoFar + expected;
+    }
 
     private SimEvent ex(List<SimEvent> into, SimEvent e, String arrivalIso) {
         e.arrival = Instant.parse(arrivalIso);
