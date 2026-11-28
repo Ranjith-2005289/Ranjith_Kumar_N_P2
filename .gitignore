@@ -4,3 +4,16 @@ target/
 *.iml
 .DS_Store
 .env
+*.log
+*.tmp
+*.swp
+*~
+hs_err_pid*
+replay_pid*
+.classpath
+.project
+.settings/
+.factorypath
+*.iws
+*.ipr
+Thumbs.db
