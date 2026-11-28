@@ -37,7 +37,7 @@ Java 21 · Spring Boot 3.4 · PostgreSQL 16 · Flyway · Nginx · Docker Compose
 | `event_log` | `event_id UUID PK`, `store_id`, `seq`, `event_type` (7 POS types + `DAY_CLOSE`, `GIFT_CARD_LEASE`), `payload JSONB`, `global_pos BIGSERIAL`; trigger blocks UPDATE/DELETE/TRUNCATE |
 | `transactions`, `parked_returns` | `txn_id PK`, `business_day`, `amount_minor`, `status`; `event_id PK/FK`, `ref_txn_id`, `resolved_at` |
 | `store_days`, `day_adjustments` | `PK(store_id, business_day)`, `total_minor`, `close_hash` (CLOSED ⇒ set); `origin_day`, `applied_day ≥ origin_day`, `source_event_id UNIQUE FK` |
-| `gift_cards`, `gift_card_leases` | `balance_minor` (< 0 only if OVERDRAWN), `offline_cap_minor`, `overspend_limit_minor` (2500); `PK(card_id, store_id)`, `granted_minor`, `used_minor ≤ granted` |
+| `gift_cards`, `gift_card_leases` | `balance_minor` (< 0 only if OVERDRAWN/BLOCKED), `offline_cap_minor`, `overspend_limit_minor` (2500); `PK(card_id, store_id)`, `granted_minor`, `used_minor ≤ granted` |
 | `gift_card_redemptions`, `loyalty_accounts`, `ledger_snapshots` | `outcome` APPLIED/DECLINED, `applied + shortfall = amount`, `flag`; `p_total`, `n_total`; `as_of_global_pos`, `state_hash` |
 
 Day closes (id from store + day) and lease grants are events in `event_log`, so a rebuild replays them in place.

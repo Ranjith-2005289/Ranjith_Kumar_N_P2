@@ -8,18 +8,32 @@ Design rationale, data model, consistency model and failure modes: **[DESIGN.md]
 ## Architecture at a glance
 
 ```
-terminals ──► Nginx :8080 ──► app-1 ─┐
+terminals ──► Nginx :8080 ──► app-1 ─┐   (each replica also runs the 02:00 auto-close job)
  (offline      (round-robin,   app-2 ─┴──► PostgreSQL 16: event_log (append-only) + projections + snapshots
   queues)       idempotent failover)
+harness/ ── HTTP only ──► Nginx   (100k-event load, 50 RPS reads, replica kill, independent oracle)
 ```
 
 Layers (dependencies point inward): `api` → `application` (handlers, services, **ports**) → `domain` (pure Java 21, no framework imports apart from Jackson annotations on the event types); `infrastructure.persistence` implements the ports with JDBC.
+
+## Requirement coverage
+
+| Requirement (Problem 2) | How it is met | Evidence |
+|---|---|---|
+| Exactly-once effects, duplicates, out-of-order, 48 h late | `event_id` dedup (`ON CONFLICT DO NOTHING`); only newly inserted events run handlers | `LedgerWorkedExamplesTest`, harness invariant 1 and "exactly-once" |
+| Orphan returns / voids parked and resolved | `parked_returns`, resolved when the sale lands | `AssessmentWorkedExamplesTest`, harness "parked" |
+| 02:00 close, adjustments in the next open day, linked to the origin day | Automatic close job + `DAY_CLOSE` event; `day_adjustments(origin_day, applied_day)` | `DayAutoCloserTest`, harness invariant 3 |
+| Offline gift cards with a configurable hard overspend limit; exact online redemption | Store balance leases out of `balance + overspend_limit`; online `FOR UPDATE` | `GiftCardLeaseTest`, `GiftCardOverspendLimitConfigTest`, harness invariant 4 |
+| Loyalty converges, negative-balance policy | PN-Counter; `FROZEN_NEGATIVE` + alert log | `LoyaltyPNCounterTest`, harness loyalty check |
+| Integer minor units; any read model rebuilt from the log | `BIGINT` money, append-only `event_log`; keyset-paged rebuild, SHA-256 state hash, snapshots | `KeysetRebuildTest`, harness invariant 5 |
+| No query sees a partly applied batch (50 RPS) | One `SERIALIZABLE` write transaction per batch, `REPEATABLE READ` readers | harness invariant 2 |
+| Two replicas, replica kill | Stateless replicas behind Nginx, idempotent retries | `./harness/run_harness.sh --chaos` |
 
 ### OOP, SOLID and patterns used
 
 | Concept | Where |
 |---|---|
-| **Encapsulation** | `GiftCard` (balance, cap and status change only through `load` / `redeemOnline` / `recordOfflineRedemption`), `LoyaltyPNCounter`, `RedemptionOutcome`. `Money` is an overflow-safe value object covered by unit tests; the ledger itself passes `long` minor units. |
+| **Encapsulation** | `GiftCard` (balance, cap, limit and status change only through `load` / `redeemOnline` / `recordOfflineRedemption` / `changeOverspendLimit`), `LoyaltyPNCounter`, `RedemptionOutcome`. `Money` is an overflow-safe value object covered by unit tests; the ledger itself passes `long` minor units. |
 | **Abstraction** | Repository **ports** in `application.port` (`EventStoreRepository`, `GiftCardRepository`, …); services depend on interfaces, JDBC lives behind them. |
 | **Polymorphism** | Sealed `PosEvent` hierarchy of records (JSON-typed via `@JsonTypeInfo`) with exhaustive `switch`; one `EventHandler<T>` per event type. |
 | **Inheritance / composition** | Small sealed/record hierarchies and exception types; behaviour is composed (handlers + services + ports) rather than inherited. |
@@ -35,7 +49,7 @@ Layers (dependencies point inward): `api` → `application` (handlers, services,
 
 ## Quick start
 
-Prerequisites: Docker (running), JDK 21+, Maven 3.9+.
+Prerequisites: Docker (running), JDK 21+, Maven 3.9+, `curl`, and free host ports 8080 (Nginx) and 5432 (PostgreSQL).
 
 ### 1. Start the stack (4 containers)
 
@@ -93,39 +107,47 @@ It generates 88,000 unique + 12,000 (12%) exact-duplicate events shuffled over 4
 ```
 #    Invariant                                                  Result
 ------------------------------------------------------------------------
-1    Store-day checksum vs independent oracle                   PASS  
+1    Store-day checksum vs independent oracle                   PASS
      30 store-days compared, 0 discrepancies (0 minor units)
-3    Day-close immutability (late events -> adjustments only)   PASS  
-     18 closed store-days: 0 mutated; 4033 post-close events booked as forward adjustments (Σ=29337796 
-     minor over 4033 adjustments); live reads saw 0 closed-day changes
-W    Assessment worked examples (p.6), exact values             PASS  
-     duplicate x3 counted once (+1250) ok; void-before-sale net 0 ok; orphan return parked then resolved 
-     (net 1500) ok; Monday closed total 2750 unchanged with same close_hash ok; +450 adjustment booked 
-     Tuesday, linked to Monday ok; offline $25+$25 on $30 (two $25 leases) -> -2000 OVERDRAWN, overspend 
-     2000 <= limit 2500 reported ok; online 2 x $20 on $30 -> 1 applied, 1 declined, balance 1000 ok; 
+3    Day-close immutability (late events -> adjustments only)   PASS
+     18 closed store-days: 0 mutated; 4120 post-close events booked as forward adjustments (Σ=29740243
+     minor over 4120 adjustments); live reads saw 0 closed-day changes
+W    Assessment worked examples (p.6), exact values             PASS
+     duplicate x3 counted once (+1250) ok; void-before-sale net 0 ok; orphan return parked then resolved
+     (net 1500) ok; Monday closed total 2750 unchanged with same close_hash ok; +450 adjustment booked
+     Tuesday, linked to Monday ok; offline $25+$25 on $30 (two $25 leases) -> -2000 OVERDRAWN, overspend
+     2000 <= limit 2500 reported ok; online 2 x $20 on $30 -> 1 applied, 1 declined, balance 1000 ok;
      loyalty 500-300-300 = -100 FROZEN_NEGATIVE ok [rebuild example: invariant 5]
-2    Read isolation under 50 RPS load                           PASS  
-     2453 reads in 49s (50.0/s: 2110 OK, 343 404 before first write), 971 probe-total samples; HTTP 5xx=0, 
+2    Read isolation under 50 RPS load                           PASS
+     2615 reads in 52s (50.0/s: 2233 OK, 382 404 before first write), 1046 probe-total samples; HTTP 5xx=0,
      I/O errors=0 (0 reads retried after the replica kill), partial-batch observations=0, non-monotonic=0
-4    Gift-card overspend <= hard limit (leases; zero online overspend) PASS  
-     40 cards, 116 store leases granted as expected (max leased on a card 7500 <= balance + limit); 12100 
-     minor redeemed online (160 racing redemptions declined), 156200 offline accepted; 30 overdrawn, max 
+4    Gift-card overspend <= hard limit (leases; zero online overspend) PASS
+     40 cards, 116 store leases granted as expected (max leased on a card 7500 <= balance + limit); 12100
+     minor redeemed online (160 racing redemptions declined), 156200 offline accepted; 30 overdrawn, max
      overspend 2300 <= hard limit 2500; overdrawn flagged 30/30; violations=0
-+    Loyalty PN-counter convergence                             PASS  
++    Loyalty PN-counter convergence                             PASS
      200 accounts (82 ended negative/FROZEN, 118 ACTIVE), 0 mismatches vs oracle
-+    Every parked VOID/RETURN resolved                          PASS  
++    Every parked VOID/RETURN resolved                          PASS
      0 unresolved parked rows for this run; 5731 events were parked on arrival (void/return before sale)
-+    Exactly-once ingestion, zero lost batches                  PASS  
-     sent 100000 events in 5471 batches: accepted 88000 (unique=88000), duplicates skipped 12000, lost 
++    Exactly-once ingestion, zero lost batches                  PASS
+     sent 100000 events in 5474 batches: accepted 88000 (unique=88000), duplicates skipped 12000, lost
      batches=0, client retries=0
-5    Deterministic rebuild SHA-256 proof                        PASS  
-     snapshot@288478 10e8e854d021a6f7…, then 45 tail events -> live state 94ca322b3c41dad2…; full rebuild 
-     replayed 176627 events -> 94ca322b3c41dad2… matched=true; snapshot+tail rebuild replayed 45 events -> 
-     94ca322b3c41dad2… matched=true; before/after digests of every rebuild identical
+5    Deterministic rebuild SHA-256 proof                        PASS
+     snapshot@149042 78a28fd0981df4dd…, then 45 tail events -> live state 818a5948e24f0b77…; full rebuild
+     replayed 88179 events -> 818a5948e24f0b77… matched=true; snapshot+tail rebuild replayed 45 events ->
+     818a5948e24f0b77… matched=true; before/after digests of every rebuild identical
+------------------------------------------------------------------------
+Traffic served by replica (X-Served-By): {app-1=3187, app-2=5333}
+HTTP status histogram (all requests):    {200=8138, 404=382}
+Run: 100,000 events sent (88,000 unique + 12,000 exact duplicates), 5,474 batches, 8 writer threads, 50 RPS read loop, 85.4s total
+
+========================================================================
 RESULT: PASS  (9/9 checks)  exit code 0
 ```
 
 Each run prefixes its ids with a run id, so reruns against a non-empty database stay independent.
+
+`--chaos` kills a replica while requests are in flight. Writes are retried by Nginx and the client (idempotent). A *read* already being streamed from the killed process can be cut off, because Nginx cannot fail over once response headers are sent (seen in 1 of 5 chaos runs), so in chaos mode the harness retries a transport-level read failure once, like any HTTP client, and reports how many it retried. HTTP 5xx are never retried, and without `--chaos` any transport error fails invariant 2.
 
 ### 4. Tear down
 
@@ -133,11 +155,10 @@ Each run prefixes its ids with a run id, so reruns against a non-empty database 
 docker compose down -v            # stop and remove containers + data volume
 ```
 
-`--chaos` kills a replica while requests are in flight. Writes are retried by Nginx and the client (idempotent). A *read* already being streamed from the killed process can be cut off, because Nginx cannot fail over once response headers are sent (seen in 1 of 5 chaos runs), so in chaos mode the harness retries a transport-level read failure once, like any HTTP client, and reports how many it retried. HTTP 5xx are never retried, and without `--chaos` any transport error fails invariant 2.
 
 ## API reference
 
-Base URL `http://localhost:8080`. Errors are RFC 7807 problem details: **400** validation / malformed body (including an attempt to inject the control events `DAY_CLOSE` or `GIFT_CARD_LEASE` into a batch, or an amount/points value that is non-positive or above 10^12 minor units), **404** unknown id, **503** (+ `Retry-After`) when serialization retries are exhausted (the batch is idempotent, so just resend it). **409** is reserved for a domain-rule violation escaping the handlers; none occurs in normal flows, because a declined online gift-card redemption is *recorded* (`outcome=DECLINED`, `reason=INSUFFICIENT_FUNDS`) and answered `200`, never an error.
+Base URL `http://localhost:8080`. Errors are RFC 7807 problem details: **400** validation / malformed body (including an attempt to inject the control events `DAY_CLOSE` or `GIFT_CARD_LEASE` into a batch, or an amount/points value that is non-positive or above 10^12 minor units), **404** unknown id, **503** (+ `Retry-After`) when serialization retries are exhausted (the batch is idempotent, so just resend it). **409** is reserved for a domain-rule violation escaping the handlers; none occurs in normal flows, because a declined online gift-card redemption is *recorded* (`outcome=DECLINED`, with reason `INSUFFICIENT_FUNDS`, `FUNDS_LEASED_TO_OFFLINE_STORES` or `CARD_BLOCKED`) and answered `200`, never an error.
 
 | Method & path | Purpose |
 |---|---|
@@ -162,7 +183,18 @@ Business day = event time − 2 h (store time zone via `ledger.store-zone`, defa
 
 ## Configuration
 
-`INSTANCE_ID` (shown in `X-Served-By`), `SPRING_DATASOURCE_URL|USERNAME|PASSWORD`, `ledger.store-zone`, `GIFT_CARD_OVERSPEND_LIMIT_MINOR` (`ledger.gift-card.default-overspend-limit-minor`, default 2500: the hard overspend limit given to every new card), `LEDGER_AUTO_CLOSE_ENABLED` (default `true`) and `LEDGER_AUTO_CLOSE_INTERVAL_MS` (default 30000), `ledger.rebuild.page-size` (default 5000 events per page), `POSTGRES_PORT` (host port for Postgres, default 5432). Schema is owned by Flyway (`V1__init_schema.sql`, `V2__gift_card_leases.sql`); Hibernate is `ddl-auto: validate`.
+| Setting (env var / property) | Default | Meaning |
+|---|---|---|
+| `INSTANCE_ID` | `local` | Replica name, returned in `X-Served-By` |
+| `SPRING_DATASOURCE_URL` / `_USERNAME` / `_PASSWORD` | local PostgreSQL | Database connection (set by `docker-compose.yml`) |
+| `GIFT_CARD_OVERSPEND_LIMIT_MINOR` (`ledger.gift-card.default-overspend-limit-minor`) | `2500` | Hard offline overspend limit given to every new card (a load may override it per card) |
+| `LEDGER_AUTO_CLOSE_ENABLED` | `true` | Run the automatic 02:00 close job |
+| `LEDGER_AUTO_CLOSE_INTERVAL_MS` | `30000` | How often the close job runs |
+| `ledger.rebuild.page-size` | `5000` | Events read per keyset page during a rebuild |
+| `ledger.store-zone` | `UTC` | Time zone used to compute the business day |
+| `POSTGRES_PORT` | `5432` | Host port published for PostgreSQL |
+
+The schema is owned by Flyway (`V1__init_schema.sql`, `V2__gift_card_leases.sql`); Hibernate runs with `ddl-auto: validate`.
 
 ## Known limits and trade-offs
 
@@ -184,14 +216,14 @@ Business day = event time − 2 h (store time zone via `ledger.store-zone`, defa
 3. **Partition `event_log` by month** (and archive cold partitions) to keep the write path, indexes and replays fast as history grows; snapshots already bound replay length.
 4. **Scheduled snapshot + shadow-rebuild verification worker:** nightly, rebuild into shadow tables off the hot path, compare SHA-256 against live, alert on drift, and only then promote the snapshot, so verification never needs the exclusive lock in production.
 5. **Cryptographic terminal identity:** per-terminal signing keys with signed batches (and key rotation) so a compromised or cloned terminal cannot forge offline redemptions.
-6. Smaller items: Nginx service discovery (DNS re-resolution), an operator endpoint to block/unblock cards, streaming/paged rebuild, per-store time zones, load-test the `max_fails`/retry tuning on multi-host deployments, and OpenAPI docs generated from the controllers.
+6. Smaller items: Nginx service discovery (DNS re-resolution), an operator endpoint to block/unblock cards, per-store time zones, a timed rebuild benchmark at 10 million events, load-testing the `max_fails`/retry tuning on multi-host deployments, and OpenAPI docs generated from the controllers.
 
 ## Repository layout
 
 ```
 DESIGN.md · README.md · docker-compose.yml · Dockerfile · nginx.conf · pom.xml
 src/main/java/com/aptos/ledger/{domain, application/{port,handler,service}, infrastructure/persistence, api, config}
-src/main/resources/{application.yml, db/migration/V1__init_schema.sql}
+src/main/resources/{application.yml, db/migration/V1__init_schema.sql, V2__gift_card_leases.sql}
 src/test/java/com/aptos/ledger/{domain, integration, api}      # 112 tests
-harness/                                                      # standalone 100k-event chaos + invariant harness
+harness/                                                      # standalone 100k-event chaos + invariant harness (see harness/README.md)
 ```
