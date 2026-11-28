@@ -14,8 +14,8 @@ Java 21 · Spring Boot 3.4 · PostgreSQL 16 · Flyway · Docker Compose. Money i
 ## 2. Component Diagram
 
 ```
- POS Terminals (online / offline queue; retry a batch until 200)
-        │ POST /api/v1/events/batch
+ POS Terminals (offline queue; retry a batch until 200)   harness/ (HTTP only: 100k events,
+        │ POST /api/v1/events/batch  ◄─────────────────────  50 RPS reads, chaos kill, oracle)
  ┌──────▼─────────────────────┐ proxy_next_upstream error timeout 502 503 504
  │ Nginx :8080  round-robin   │ non_idempotent (safe: ingestion is idempotent)
  └──────┬──────────────┬──────┘
@@ -28,6 +28,7 @@ Java 21 · Spring Boot 3.4 · PostgreSQL 16 · Flyway · Docker Compose. Money i
  │ day_adjustments, gift_cards, gift_card_redemptions,       │
  │ loyalty_accounts          Snapshot store: ledger_snapshots│
  └───────────────────────────────────────────────────────────┘
+ Flyway V1__init_schema.sql runs at app start; Hibernate ddl-auto=validate
 ```
 
 ## 3. Data Model (Flyway `V1__init_schema.sql`)
@@ -68,4 +69,5 @@ Java 21 · Spring Boot 3.4 · PostgreSQL 16 · Flyway · Docker Compose. Money i
 - **PostgreSQL as event store *and* projection DB (no Kafka):** append and projection update share one ACID transaction (no dual writes/outbox), fitting single-node Docker at 50 RPS. Cost: one write bottleneck; `global_pos` leaves a CDC path.
 - **Offline cap $25 (`2500`) per card per terminal:** terminals cannot see each other, so two offline stores can each approve $25 on a $30 card. We accept both (the customer already left); worst-case loss is *offline terminals × cap* per card, with the exact `shortfall_minor` reported. Lower cap ⇒ less fraud, more declined offline purchases; higher ⇒ the reverse.
 - **Nginx tuning (found by the harness):** `http_503` in `proxy_next_upstream` counts app 503s as upstream failures; at `max_fails=2` a burst ejected *both* healthy replicas. Now `max_fails=10`; `/api/v1/admin/` has a long timeout, no failover.
+- **Residual risks:** the offline overspend bound scales with the number of offline stores (*terminals × $25 − balance*; balance leases would remove it); Nginx resolves `app-1`/`app-2` once at startup; Nginx is published on fixed host port 8080; replay can pick a different online-race winner (balances and hashes still match).
 - **Cut:** auth, multi-currency, multi-region, `event_log` partitioning, per-store time zones.

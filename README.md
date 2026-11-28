@@ -53,8 +53,9 @@ curl -si -X POST http://localhost:8080/api/v1/events/batch -H 'Content-Type: app
   "events":[{"eventId":"aaaaaaaa-0000-0000-0000-000000000001","storeId":"store-1","terminalId":"t1","seq":1,
              "occurredAt":"2026-03-10T10:00:00Z","payload":{"type":"SALE","txnId":"T-1","amountMinor":4200}}]}'
 curl -s http://localhost:8080/api/v1/stores/store-1/days/2026-03-10
-docker compose down -v            # stop and remove containers + data volume
 ```
+
+Keep the stack running for steps 2-3; the tear-down command is at the end of step 3.
 
 ### 2. Run the tests (68)
 
@@ -110,6 +111,12 @@ RESULT: PASS  (9/9 checks)  exit code 0
 
 Each run prefixes its ids with a run id, so reruns against a non-empty database stay independent.
 
+### 4. Tear down
+
+```bash
+docker compose down -v            # stop and remove containers + data volume
+```
+
 `--chaos` kills a replica while requests are in flight. Writes are retried by Nginx and the client (idempotent). A *read* already being streamed from the killed process can be cut off, because Nginx cannot fail over once response headers are sent (seen in 1 of 5 chaos runs), so in chaos mode the harness retries a transport-level read failure once, like any HTTP client, and reports how many it retried. HTTP 5xx are never retried, and without `--chaos` any transport error fails invariant 2.
 
 ## API reference
@@ -144,6 +151,7 @@ Business day = event time − 2 h (store time zone via `ledger.store-zone`, defa
 - **Snapshots and rebuilds briefly pause writes.** They take an exclusive PostgreSQL advisory lock (ingestion holds the shared one) so a snapshot can never miss an uncommitted lower-position event; a rebuild also replays the whole log in memory inside one transaction, so it is an operator action, not a hot path.
 - **Contention shows up as 503 + retry.** Batches run at `SERIALIZABLE` and are retried up to 20 times with jittered backoff; under extreme contention the API answers 503 and the (idempotent) client resends.
 - **`BLOCKED` gift cards** are honoured (online redemptions are declined with `CARD_BLOCKED`, offline ones are still recorded) but no endpoint sets that status; it is an operator/database action.
+- **Fixed host port 8080.** Nginx is published as `8080:8080` in `docker-compose.yml`; if the port is taken, edit that mapping and pass `--base-url http://localhost:<port>` to the harness (only Postgres's host port is configurable, via `POSTGRES_PORT`).
 - **Nginx resolves `app-1`/`app-2` once at startup.** A restarted container normally keeps its Docker network address, but a replica that comes back on a *different* address would not be picked up until Nginx is reloaded.
 - Out of scope: authentication beyond network isolation, multi-currency, multi-region, per-store time zones.
 
