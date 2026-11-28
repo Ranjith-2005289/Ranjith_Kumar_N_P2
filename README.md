@@ -56,7 +56,7 @@ curl -s http://localhost:8080/api/v1/stores/store-1/days/2026-03-10
 docker compose down -v            # stop and remove containers + data volume
 ```
 
-### 2. Run the tests (66)
+### 2. Run the tests (68)
 
 ```bash
 mvn clean test        # needs Docker running: integration tests start PostgreSQL 16 via Testcontainers (~1-2 min)
@@ -64,7 +64,7 @@ mvn clean test        # needs Docker running: integration tests start PostgreSQL
 
 | Suite | Tests |
 |---|---|
-| Domain unit tests (`Money`, `BusinessDayResolver`, `GiftCard`, `LoyaltyPNCounter`, state/events) | 27 |
+| Domain unit tests (`Money`, `BusinessDayResolver`, `GiftCard`, `LoyaltyPNCounter`, state/events) | 29 |
 | Assessment page-6 worked examples, verbatim (`e-101` ×3, `v-7`/`s-40`, `r-9`/`s-55`, Monday close + `+450`, $30 card offline and online, `500-300-300`, totals-table SHA-256) | 8 |
 | Worked examples against real PostgreSQL + Flyway (duplicates ×3, void/orphan return before sale, post-close sale, offline + concurrent online double-spend, loyalty orders, rebuild hashes, append-only trigger) | 13 |
 | REST API (MockMvc on real PostgreSQL: status codes, validation, `X-Served-By`, end-to-end flows) | 12 |
@@ -114,7 +114,7 @@ Each run prefixes its ids with a run id, so reruns against a non-empty database 
 
 ## API reference
 
-Base URL `http://localhost:8080`. Errors are RFC 7807 problem details: **400** validation / malformed body (including an attempt to inject `DAY_CLOSE`), **404** unknown id, **503** (+ `Retry-After`) when serialization retries are exhausted (the batch is idempotent, so just resend it). **409** is reserved for a domain-rule violation escaping the handlers; none occurs in normal flows, because a declined online gift-card redemption is *recorded* (`outcome=DECLINED`, `reason=INSUFFICIENT_FUNDS`) and answered `200`, never an error.
+Base URL `http://localhost:8080`. Errors are RFC 7807 problem details: **400** validation / malformed body (including an attempt to inject `DAY_CLOSE`, or an amount/points value that is non-positive or above 10^12 minor units), **404** unknown id, **503** (+ `Retry-After`) when serialization retries are exhausted (the batch is idempotent, so just resend it). **409** is reserved for a domain-rule violation escaping the handlers; none occurs in normal flows, because a declined online gift-card redemption is *recorded* (`outcome=DECLINED`, `reason=INSUFFICIENT_FUNDS`) and answered `200`, never an error.
 
 | Method & path | Purpose |
 |---|---|
@@ -162,6 +162,6 @@ Business day = event time − 2 h (store time zone via `ledger.store-zone`, defa
 DESIGN.md · README.md · docker-compose.yml · Dockerfile · nginx.conf · pom.xml
 src/main/java/com/aptos/ledger/{domain, application/{port,handler,service}, infrastructure/persistence, api, config}
 src/main/resources/{application.yml, db/migration/V1__init_schema.sql}
-src/test/java/com/aptos/ledger/{domain, integration, api}      # 66 tests
+src/test/java/com/aptos/ledger/{domain, integration, api}      # 68 tests
 harness/                                                      # standalone 100k-event chaos + invariant harness
 ```

@@ -102,9 +102,19 @@ public sealed interface PosEvent {
         }
     }
 
+    /**
+     * Upper bound for any single amount/points value (10^12 minor units). The projections add these in SQL
+     * (bigint), so an unbounded value could overflow a running total and fail the whole batch with a 500 on
+     * every retry; rejecting it at the edge turns that poison batch into a clean 400.
+     */
+    long MAX_AMOUNT_MINOR = 1_000_000_000_000L;
+
     private static void requirePositive(long v, String name) {
         if (v <= 0) {
             throw new IllegalArgumentException(name + " must be positive, was " + v);
+        }
+        if (v > MAX_AMOUNT_MINOR) {
+            throw new IllegalArgumentException(name + " must be <= " + MAX_AMOUNT_MINOR + ", was " + v);
         }
     }
 }

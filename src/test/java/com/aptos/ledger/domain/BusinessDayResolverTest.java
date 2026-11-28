@@ -40,4 +40,16 @@ class BusinessDayResolverTest {
         assertThat(tokyo.resolve(Instant.parse("2026-03-10T16:59:59Z"))).isEqualTo(LocalDate.of(2026, 3, 10));
         assertThat(tokyo.resolve(Instant.parse("2026-03-10T17:00:00Z"))).isEqualTo(LocalDate.of(2026, 3, 11));
     }
+
+    @Test
+    void dstTransitionsKeepWallClockTwoAmBoundary() {
+        BusinessDayResolver ny = new BusinessDayResolver(ZoneId.of("America/New_York"));
+        // spring forward 2026-03-08: 02:00 EST -> 03:00 EDT. 06:59:59Z = 01:59:59 EST (prev day); 07:00Z = 03:00 EDT
+        assertThat(ny.resolve(Instant.parse("2026-03-08T06:59:59Z"))).isEqualTo(LocalDate.of(2026, 3, 7));
+        assertThat(ny.resolve(Instant.parse("2026-03-08T07:00:00Z"))).isEqualTo(LocalDate.of(2026, 3, 8));
+        // fall back 2026-11-01: 01:30 happens twice (05:30Z EDT and 06:30Z EST), both still the previous day
+        assertThat(ny.resolve(Instant.parse("2026-11-01T05:30:00Z"))).isEqualTo(LocalDate.of(2026, 10, 31));
+        assertThat(ny.resolve(Instant.parse("2026-11-01T06:30:00Z"))).isEqualTo(LocalDate.of(2026, 10, 31));
+        assertThat(ny.resolve(Instant.parse("2026-11-01T07:00:00Z"))).isEqualTo(LocalDate.of(2026, 11, 1));
+    }
 }
